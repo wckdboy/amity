@@ -50,3 +50,101 @@ targets:
         CODE_SIGN_STYLE: Automatic
         DEVELOPMENT_TEAM: XKA8CGC2AB
         ENABLE_PREVIEWS: YES
+
+  # On-device tests (App/Tests/README.md). Not in the Phren scheme, so the CI build is unchanged.
+  # Unit tests are hosted by PhrenTestHost, a separate app with its own container, never by Phren,
+  # so they can never open the owner's creature.
+  PhrenTestHost:
+    type: application
+    platform: iOS
+    sources:
+      - path: Tests/PhrenTestHost
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: sh.amity.phren.testhost
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Phren Tests
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: XKA8CGC2AB
+  PhrenCoreDeviceTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      # PhrenCore's own test sources, compiled as they are, to prove the golden values on iPhone.
+      - path: ../PhrenCore/Tests/PhrenCoreTests
+      - path: Tests/PhrenCoreDeviceTests
+    dependencies:
+      - target: PhrenTestHost
+      - package: PhrenCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: sh.amity.phren.coredevicetests
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: XKA8CGC2AB
+        TARGETED_DEVICE_FAMILY: "1"
+  PhrenAppTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests/PhrenAppTests
+      # The app's pure parts, compiled straight into the test bundle (no host app).
+      - path: Phren/TestMode.swift
+      - path: Phren/Senses/SenseGate.swift
+      - path: Phren/Senses/Hearing.swift
+      - path: Phren/Body.swift
+      - path: Phren/Expression.swift
+      - path: Phren/Flora.swift
+      - path: Phren/Meshes.swift
+      - path: Phren/Renderer.swift
+      - path: Phren/Scene.swift
+      - path: Phren/Surface.swift
+      - path: Phren/World.swift
+    dependencies:
+      - target: PhrenTestHost
+      - package: PhrenCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: sh.amity.phren.apptests
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: XKA8CGC2AB
+        TARGETED_DEVICE_FAMILY: "1"
+  PhrenUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: Tests/PhrenUITests
+    dependencies:
+      - target: Phren
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: sh.amity.phren.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: XKA8CGC2AB
+        TARGETED_DEVICE_FAMILY: "1"
+        TEST_TARGET_NAME: Phren
+
+schemes:
+  Phren:
+    build:
+      targets:
+        Phren: all
+    run:
+      config: Debug
+    archive:
+      config: Release
+  PhrenDeviceTests:
+    build:
+      targets:
+        Phren: [running, testing]
+    test:
+      config: Debug
+      gatherCoverageData: false
+      targets:
+        - PhrenCoreDeviceTests
+        - PhrenAppTests
+        - PhrenUITests
