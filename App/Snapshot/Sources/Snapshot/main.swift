@@ -1,19 +1,24 @@
 import AppKit
+import Metal
 import PhrenCore
 import SwiftUI
+import simd
 
-// Renders the app's own World, BodyModel and shaders offscreen into PNG sheets, so visual
-// changes can be checked without a device. Usage: Snapshot <out-dir> <metallib> [name]
-// Writes <name>.png (four states), .close.png, .sleep.png, .strip.png (motion), .pulse.png (one
-// beat), .touch.png (touch light), .genomes.png (six adults), .growth.png (maturity 0 to 5) and
-// .egg.png (the hatch screen's egg).
+// Renders the app's own BodyModel through the app's own 3D Renderer offscreen, into PNG sheets, so
+// visual changes can be checked without a device; and measures GPU frame time at iPhone resolution.
+// Usage: Snapshot <out-dir> <metallib> [name]
+// Writes <name>.png (four states), .close.png (close-up with depth of field), .sleep.png,
+// .strip.png (motion), .pulse.png (one beat), .touch.png, .genomes.png (six adults),
+// .growth.png (maturity 0 to 5) and .egg.png (the hatch screen's egg).
 
-let size = CGSize(width: 393, height: 852)
 let args = CommandLine.arguments
 let outDir = URL(fileURLWithPath: args[1], isDirectory: true)
 let name = args.count > 3 ? args[3] : "phren"
 try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
 func out(_ suffix: String) -> URL { outDir.appending(path: name + suffix + ".png") }
+
+/// iPhone 17 Pro Max class portrait resolution, in pixels.
+let phoneSize = (w: 1320, h: 2868)
 
 func moment(_ hues: [Double], sat: Double = 0.55, unix: Int64, bright: Double = 0.5) -> Moment {
     Moment(unixTime: unix, utcOffsetSeconds: 3600,
@@ -44,21 +49,64 @@ func awake(from m: Moment) -> Life {
 }
 
 @MainActor
+final class Offscreen {
+    let device: MTLDevice
+    let renderer: Renderer
+    var targets: [String: MTLTexture] = [:]
+
+    init(library: URL) throws {
+        guard let d = MTLCreateSystemDefaultDevice() else { throw RendererError.setup("no Metal device") }
+        device = d
+        renderer = try Renderer(device: d, library: try d.makeLibrary(URL: library), outputFormat: .rgba8Unorm)
+    }
+
+    func target(_ w: Int, _ h: Int) -> MTLTexture {
+        let key = "\(w)x\(h)"
+        if let t = targets[key] { return t }
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: w, height: h, mipmapped: false)
+        d.usage = [.renderTarget, .shaderRead]
+        d.storageMode = .shared
+        let t = device.makeTexture(descriptor: d)!
+        targets[key] = t
+        return t
+    }
+
+    func frame(life: Life, body: BodyModel, w: Int, h: Int, wait: Bool = true) -> MTLTexture {
+        let t = target(w, h)
+        let cb = renderer.makeCommandBuffer()!
+        renderer.encode(cb, life: life, body: body, output: t)
+        cb.commit()
+        if wait { cb.waitUntilCompleted() }
+        return t
+    }
+
+    func image(_ t: MTLTexture, crop: CGRect? = nil) -> CGImage {
+        let w = t.width, h = t.height
+        var bytes = [UInt8](repeating: 0, count: w * h * 4)
+        t.getBytes(&bytes, bytesPerRow: w * 4, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+        let provider = CGDataProvider(data: Data(bytes) as CFData)!
+        let img = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
+                          space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                          bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                          provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)!
+        return crop.map { img.cropping(to: $0)! } ?? img
+    }
+}
+
+@MainActor
 final class Sim {
     let life: Life
     let body: BodyModel
     var date = Date(timeIntervalSince1970: 0)
 
-    init(_ life: Life, seed: UInt64 = 7, maturity: Double = 3.5) {
+    init(_ life: Life, seed: UInt64 = 7, maturity: Double = 3.5, framing: Float = 0) {
         self.life = life
         body = BodyModel(seed: seed)
-        body.sceneSize = size
+        body.aspect = Float(phoneSize.w) / Float(phoneSize.h)
         body.maturity = maturity
+        body.framing = framing
     }
 
-    var center: CGPoint { CGPoint(x: body.position.x * size.width, y: body.position.y * size.height) }
-
-    /// Runs `s` seconds at 60 Hz; `touch` is a scene point (0...1) or a function of time.
     func run(_ s: Double, touch: ((Double) -> CGPoint?)? = nil) {
         let n = Int((s * 60).rounded())
         for i in 0..<n {
@@ -68,50 +116,53 @@ final class Sim {
         }
     }
 
-    /// A point on the body, offset in body radii (screen axes), in scene coordinates.
-    func onBody(_ dx: Double, _ dy: Double) -> CGPoint {
-        CGPoint(x: (center.x + dx * body.bell.R) / size.width, y: (center.y + dy * body.bell.R) / size.height)
+    /// Where a world point appears on screen (0...1, y down).
+    func screen(_ p: SIMD3<Float>) -> CGPoint {
+        let c = body.camera.viewProj * SIMD4<Float>(p, 1)
+        return CGPoint(x: Double(c.x / c.w) * 0.5 + 0.5, y: 0.5 - Double(c.y / c.w) * 0.5)
     }
 
-    func image(scale: CGFloat = 1) -> CGImage {
-        let r = ImageRenderer(content: World.scene(size: size, life: life, body: body))
-        r.scale = scale
-        return r.cgImage!
-    }
-
-    /// A close crop, centred a little below the bell so tentacles show.
-    func close(scale: CGFloat = 2, half: Int = 260, below: Double = 0.35) -> CGImage {
-        let c = CGPoint(x: center.x, y: center.y + body.bell.R * below)
-        return crop(image(scale: scale), around: c, scale: scale, half: half)
+    /// A point on the bell, offset in bell radii in screen-ish axes.
+    func onBody(_ dx: Float, _ dy: Float) -> CGPoint {
+        screen(body.position + SIMD3<Float>(dx, -dy, 0) * body.bell.R)
     }
 }
 
-func crop(_ img: CGImage, around p: CGPoint, scale: CGFloat, half: Int) -> CGImage {
-    let cx = Int(p.x * scale), cy = Int(p.y * scale)
-    let x = min(max(0, cx - half), img.width - half * 2), y = min(max(0, cy - half), img.height - half * 2)
-    return img.cropping(to: CGRect(x: x, y: y, width: half * 2, height: half * 2))!
+/// Renders full frames at phone resolution, or a square crop around the creature (for framed shots).
+@MainActor
+func shot(_ o: Offscreen, _ s: Sim, square: Bool = false) -> CGImage {
+    let t = o.frame(life: s.life, body: s.body, w: phoneSize.w, h: phoneSize.h)
+    guard square else { return o.image(t) }
+    let c = s.screen(s.body.position - SIMD3<Float>(0, s.body.bell.R * 0.5, 0))
+    let side = phoneSize.w
+    let y = min(max(Int(c.y * Double(phoneSize.h)) - side / 2, 0), phoneSize.h - side)
+    return o.image(t, crop: CGRect(x: 0, y: y, width: side, height: side))
 }
 
-/// Lays images out in rows of `columns`, on black, and writes a PNG.
-func sheet(_ images: [CGImage], columns: Int? = nil, to url: URL) {
+/// Lays images out in rows of `columns`, scaled by `scale`, on black, and writes a PNG.
+func sheet(_ images: [CGImage], columns: Int? = nil, scale: CGFloat = 0.5, to url: URL) {
     let cols = columns ?? images.count
-    let w = images.map(\.width).max()!, h = images.map(\.height).max()!, gap = 4
+    let w = Int(CGFloat(images.map(\.width).max()!) * scale), h = Int(CGFloat(images.map(\.height).max()!) * scale), gap = 4
     let rows = (images.count + cols - 1) / cols
     let ctx = CGContext(data: nil, width: cols * (w + gap) - gap, height: rows * (h + gap) - gap, bitsPerComponent: 8,
-                        bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                        bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
                         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    ctx.interpolationQuality = .high
     ctx.setFillColor(.black)
     ctx.fill(CGRect(x: 0, y: 0, width: ctx.width, height: ctx.height))
     for (i, img) in images.enumerated() {
         let col = i % cols, row = i / cols
-        ctx.draw(img, in: CGRect(x: col * (w + gap), y: ctx.height - (row + 1) * (h + gap) + gap, width: img.width, height: img.height))
+        ctx.draw(img, in: CGRect(x: col * (w + gap), y: ctx.height - (row + 1) * (h + gap) + gap, width: w, height: h))
     }
     try! NSBitmapImageRep(cgImage: ctx.makeImage()!).representation(using: .png, properties: [:])!.write(to: url)
     print("wrote", url.path)
 }
 
 MainActor.assumeIsolated {
-    World.shaders = ShaderLibrary(url: URL(fileURLWithPath: args[2]))
+    let libURL = URL(fileURLWithPath: args[2])
+    World.shaders = ShaderLibrary(url: libURL)
+    let o = try! Offscreen(library: libURL)
+    print("MetalFX:", o.renderer.renderScale < 1 ? "requested" : "off")
 
     let hatched = Life.hatch(from: phone)
     let awakeLife = awake(from: phone)
@@ -124,73 +175,95 @@ MainActor.assumeIsolated {
     rough.advance(to: rough.state.tick + 4)
     print("awake:", awakeLife.state.activity, "asleep:", asleep.state.activity, "other:", other.state.activity)
 
-    // Four states: newly hatched, awake with a finger near, asleep, another genome.
+    // GPU time at phone resolution: 240 frames of the awake adult, pipelined three deep; at the
+    // shipping render scale with MetalFX, then at native resolution for comparison.
+    print("GPU:", o.device.name)
+    for scale: Float in [1.0, 0.67] {
+        o.renderer.renderScale = scale
+        let timed = Sim(awakeLife); timed.run(3)
+        for _ in 0..<30 { _ = o.frame(life: timed.life, body: timed.body, w: phoneSize.w, h: phoneSize.h) }
+        o.renderer.timing.reset()
+        for _ in 0..<240 {
+            timed.run(1.0 / 60)
+            _ = o.frame(life: timed.life, body: timed.body, w: phoneSize.w, h: phoneSize.h, wait: false)
+        }
+        _ = o.frame(life: timed.life, body: timed.body, w: phoneSize.w, h: phoneSize.h)
+        let g = o.renderer.timing.summary
+        print(String(format: "GPU frame at %dx%d (render scale %.2f, MetalFX %@): median %.2f ms, p95 %.2f ms",
+                     phoneSize.w, phoneSize.h, scale, o.renderer.usesMetalFX ? "on" : "off", g.median, g.p95))
+    }
+
+    // Four states: newly hatched (adult form by default), with a finger near, asleep, another genome.
     let a = Sim(hatched); a.run(4)
-    let b = Sim(awakeLife); b.run(2); b.run(2) { _ in CGPoint(x: 0.5, y: 0.82) }
-    let c = Sim(asleep); c.run(4)
+    let b = Sim(awakeLife); b.run(2); b.run(2) { _ in CGPoint(x: 0.5, y: 0.75) }
+    let c = Sim(asleep); c.run(5)
     let d = Sim(other); d.run(4)
-    sheet([a.image(), b.image(), c.image(), d.image()], to: out(""))
-    sheet([a.close(scale: 3, half: 330)], to: out(".close"))
-    sheet([c.close(scale: 3, half: 330)], to: out(".sleep"))
+    sheet([shot(o, a), shot(o, b), shot(o, c), shot(o, d)], scale: 0.35, to: out(""))
+
+    // Close-up, with depth of field and refraction.
+    let cl = Sim(awakeLife, framing: 1); cl.run(4)
+    sheet([shot(o, cl, square: true)], scale: 1, to: out(".close"))
+    let sl = Sim(asleep, framing: 0.9); sl.run(5)
+    sheet([shot(o, sl, square: true)], scale: 0.6, to: out(".sleep"))
 
     // Motion: six frames 0.4 s apart (a finger to the left from the fourth), then rough handling.
-    let m = Sim(hatched); m.run(4)
+    let m = Sim(hatched, framing: 0.6); m.run(4)
     var frames: [CGImage] = []
     for i in 0..<6 {
-        if i > 0 { m.run(0.4) { _ in i >= 3 ? CGPoint(x: 0.2, y: 0.5) : nil } }
-        frames.append(m.close())
+        if i > 0 { m.run(0.4) { _ in i >= 3 ? CGPoint(x: 0.15, y: 0.45) : nil } }
+        frames.append(shot(o, m, square: true))
     }
-    let r = Sim(rough); r.run(4)
+    let r = Sim(rough, framing: 0.6); r.run(4)
     r.body.react(to: .shake); r.run(0.35)
-    frames.append(r.close())
+    frames.append(shot(o, r, square: true))
     r.run(2.5)
-    frames.append(r.close())
-    sheet(frames, to: out(".strip"))
+    frames.append(shot(o, r, square: true))
+    sheet(frames, scale: 0.3, to: out(".strip"))
 
-    // One beat: eight frames across a pulse, contraction then the slow relaxation.
-    let pb = Sim(awakeLife); pb.run(4)
+    // One beat: eight frames across a pulse.
+    let pb = Sim(awakeLife, framing: 0.85); pb.run(4)
     while pb.body.pulsePhase > 0.05 { pb.run(1.0 / 60) }
     let period = 1 / max(pb.body.pulseRate, 0.1)
     var beat: [CGImage] = []
     for _ in 0..<8 {
-        beat.append(pb.close(scale: 2, half: 230))
+        beat.append(shot(o, pb, square: true))
         pb.run(period / 8)
     }
-    sheet(beat, to: out(".pulse"))
+    sheet(beat, scale: 0.3, to: out(".pulse"))
     print("pulse rate:", pb.body.pulseRate)
 
     // Touch: a poke and its burst draining back; a stroke; a hold and its release; a shake.
     var touch: [CGImage] = []
-    let t = Sim(awakeLife); t.run(4)
+    let t = Sim(awakeLife, framing: 0.8); t.run(4)
     let pokeAt = t.onBody(0.35, -0.2)
     t.run(0.08) { _ in pokeAt }
     t.body.finger = pokeAt
     t.body.react(to: .poke)
     t.run(0.12)
-    touch.append(t.close())
-    for dt in [0.35, 0.6, 1.0, 1.6] { t.run(dt); touch.append(t.close()) }
-    let s = Sim(awakeLife); s.run(4)
-    let s0 = s.onBody(-0.2, -0.6)
-    s.run(0.6) { tt in CGPoint(x: s0.x + 0.06 * tt / 0.6, y: s0.y + 0.12 * tt / 0.6) }
-    touch.append(s.close())
-    let h = Sim(awakeLife); h.run(4)
-    let h0 = h.onBody(0.1, 0.1)
+    touch.append(shot(o, t, square: true))
+    for dt in [0.35, 0.6, 1.0, 1.6] { t.run(dt); touch.append(shot(o, t, square: true)) }
+    let s = Sim(awakeLife, framing: 0.8); s.run(4)
+    let s0 = s.onBody(-0.3, -0.3)
+    s.run(0.6) { tt in CGPoint(x: s0.x + 0.08 * tt / 0.6, y: s0.y + 0.04 * tt / 0.6) }
+    touch.append(shot(o, s, square: true))
+    let h = Sim(awakeLife, framing: 0.8); h.run(4)
+    let h0 = h.onBody(0.1, -0.1)
     h.run(2.2) { _ in h0 }
-    touch.append(h.close())
+    touch.append(shot(o, h, square: true))
     h.run(0.6) { _ in h0 }
-    touch.append(h.close())
+    touch.append(shot(o, h, square: true))
     h.body.finger = h0
     h.body.react(to: .hold)
     h.run(0.5)
-    touch.append(h.close())
-    let k = Sim(rough); k.run(4)
+    touch.append(shot(o, h, square: true))
+    let k = Sim(rough, framing: 0.8); k.run(4)
     k.body.finger = k.onBody(0, 0)
     k.body.react(to: .shake)
     k.run(0.3)
-    touch.append(k.close())
-    sheet(touch, columns: 5, to: out(".touch"))
+    touch.append(shot(o, k, square: true))
+    sheet(touch, columns: 5, scale: 0.3, to: out(".touch"))
 
-    // Genomes: six moments, awake, close up.
+    // Six adult genomes.
     let moments: [Moment] = [
         phone,
         moment([0.78, 0.45, 0.33], unix: 1_796_440_000),
@@ -204,18 +277,18 @@ MainActor.assumeIsolated {
         let life = awake(from: mo)
         let f = Form(life.genome.body)
         print("genome \(i): aspect \(String(format: "%.2f", f.bellAspect)) cut \(String(format: "%.2f", f.marginCut)) tentacles \(f.tentacles) canals \(f.canals)\(f.branched ? " branched" : "") scallops \(f.scallops) frill \(String(format: "%.2f", f.frill)) gonad \(String(format: "%.2f", f.gonadShape))")
-        let g = Sim(life, seed: UInt64(11 + i)); g.run(4)
-        gens.append(g.close(scale: 2, half: 260))
+        let g = Sim(life, seed: UInt64(11 + i), framing: 0.8); g.run(4)
+        gens.append(shot(o, g, square: true))
     }
-    sheet(gens, columns: 3, to: out(".genomes"))
+    sheet(gens, columns: 3, scale: 0.4, to: out(".genomes"))
 
     // Growth: planula, ephyra, young medusa, medusa, elder; the same genome, densely sampled.
     var growth: [CGImage] = []
     for mt in [0.0, 0.5, 0.9, 1.1, 1.4, 1.7, 2.0, 2.3, 2.6, 3.0, 3.5, 4.0, 4.5, 5.0] {
-        let g = Sim(awakeLife, maturity: mt); g.run(4)
-        growth.append(g.close(scale: 2, half: 230))
+        let g = Sim(awakeLife, framing: 0.85); g.body.maturity = mt; g.run(4)
+        growth.append(shot(o, g, square: true))
     }
-    sheet(growth, columns: 7, to: out(".growth"))
+    sheet(growth, columns: 7, scale: 0.25, to: out(".growth"))
 
     // The egg on the hatch screen, three moments.
     var eggs: [CGImage] = []
@@ -225,5 +298,5 @@ MainActor.assumeIsolated {
         rr.scale = 2
         eggs.append(rr.cgImage!)
     }
-    sheet(eggs, to: out(".egg"))
+    sheet(eggs, scale: 1, to: out(".egg"))
 }
