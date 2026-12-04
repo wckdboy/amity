@@ -28,9 +28,10 @@ struct AlivenessTests {
     }
 
     @Test(arguments: [1, 2]) func aDayAloneIsVariedSmoothAndLeavesSomeTraces(version: Int) throws {
-        let rules = try Rules.forVersion(version)
-        var life = Life.hatch(from: Scenario.dusk, rules: rules)
-        try life.record(.sessionEnded, at: 60)
+        // Under RulesV2 a newborn cell can't make traces yet (it starts as a larva), so the
+        // V2 creature is raised to a juvenile first; `aCellLeavesNoTraces` covers the newborn.
+        var life = version == 1 ? Life.hatch(from: Scenario.dusk, rules: RulesV1.self) : Scenario.juvenile
+        try life.record(.sessionEnded, at: life.state.tick + 60)
         let report = Aliveness.observe(life, for: Scenario.day)
         #expect(report.distinctActivities >= 5, "\(report)")
         // Lower is better, to a point: a creature that never repeats has no habits.

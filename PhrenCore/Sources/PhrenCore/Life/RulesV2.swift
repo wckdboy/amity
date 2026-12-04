@@ -1,5 +1,7 @@
-// FROZEN once a creature lives under it. Do not change behavior here: the golden test in
-// RulesV2GoldenTests pins it. Put new behavior in RulesV3. Portable arithmetic only (AGENTS.md).
+// NOT FROZEN YET. RulesV2 freezes when the first creature hatches under it (or migrates to it)
+// on a device. Until then its golden values in RulesV2GoldenTests may change, but only
+// explicitly: every change states the old and new values in its commit message. From then on,
+// do not change behavior here; put new behavior in RulesV3. Portable arithmetic only (AGENTS.md).
 
 /// The second laws of a Phren's life. RulesV1's laws, copied unchanged where nothing new touches
 /// them so a migrated creature keeps its nature, plus:
@@ -12,6 +14,10 @@
 /// - **Anticipation.** It learns when you tend to arrive and, near that time, leans toward the
 ///   glass. Internal only: nothing about it asks you back or sours if you don't come.
 /// - **Boredom.** Falling into the same sequence of activities makes it seek something new.
+/// - **Growing up** and **its world** (RulesV2World.swift): one continuous maturity from cell to
+///   elder, fed by light, food, care and your life outside, gated by lived time and life; a form
+///   bent by experience; a pool of water, light and flora that it grazes and that the real world
+///   reaches into. What it can sense and do widens as it grows.
 ///
 /// Absence still never lowers trust, and no sense does either: only treatment does.
 public enum RulesV2: LifeRules {
@@ -62,6 +68,7 @@ public enum RulesV2: LifeRules {
             rng: Rng(seed: genome.seed),
             mind: Mind()
         )
+        ensure(&s, genome: genome)
         noteFirst(.hatching, in: &s)
         return s
     }
@@ -69,7 +76,7 @@ public enum RulesV2: LifeRules {
     // MARK: Time
 
     public static func step(_ s: inout CreatureState, genome: Genome, dt: Int64) {
-        if s.mind == nil { s.mind = Mind() }
+        ensure(&s, genome: genome)
         let t = genome.temperament
         let d = Double(dt)
         // Whole minutes crossed by this step: slow processes (drift, memory fading) run per minute.
@@ -102,7 +109,8 @@ public enum RulesV2: LifeRules {
         let arousalTarget = M.clamp(
             b.arousal * (night ? 0.7 : 1) + activityArousal(s.activity) - 0.3 * p.fatigue
                 + (s.userPresent ? 0.05 : 0) + (world.lookedAt ? 0.05 : 0) - 0.1 * world.darkness
-                - (world.pocketed ? 0.12 : 0) + 0.08 * world.carried)
+                - (world.pocketed ? 0.12 : 0) + 0.08 * world.carried
+                - 0.08 * M.smoothstep(4, 4.5, s.growth!.maturity))
         p.arousal = M.approach(p.arousal, arousalTarget, d / 300)
 
         if sleeping {
@@ -196,6 +204,7 @@ public enum RulesV2: LifeRules {
             let seconds = Double(minutes * 60)
             fadeMemories(&s, seconds: seconds)
             recover(&s, seconds: seconds)
+            stepWorld(&s, genome: genome, seconds: seconds)
         }
 
         s.tick += dt
@@ -223,6 +232,7 @@ public enum RulesV2: LifeRules {
         if minutes > 0 {
             fadeMemories(&s, seconds: Double(minutes * 60) * 0.25)
             recover(&s, seconds: Double(minutes * 60))
+            stepWorld(&s, genome: genome, seconds: Double(minutes * 60))
         }
     }
 
@@ -280,7 +290,7 @@ public enum RulesV2: LifeRules {
         }
     }
 
-    private static func darkness(_ kind: String, level: Double) -> Double {
+    static func darkness(_ kind: String, level: Double) -> Double {
         switch kind {
         case "dark": 1
         case "dim": 0.6
@@ -291,7 +301,7 @@ public enum RulesV2: LifeRules {
     }
 
     /// How fast a kind of motion carries it along, 0 for staying put.
-    private static func speed(_ kind: String) -> Double {
+    static func speed(_ kind: String) -> Double {
         switch kind {
         case "walking": 0.4
         case "cycling": 0.6
@@ -306,7 +316,8 @@ public enum RulesV2: LifeRules {
     /// How much now is near a time you usually arrive, in [0, 1]. Looks twenty minutes ahead.
     /// Needs a few arrivals before it means anything.
     static func anticipation(_ s: CreatureState) -> Double {
-        guard let bins = s.mind?.arrivals, bins.count == 24 else { return 0 }
+        // Anticipating you comes with being a juvenile; arrivals are noted from the start.
+        guard phase(s) >= .juvenile, let bins = s.mind?.arrivals, bins.count == 24 else { return 0 }
         var total = 0.0
         for x in bins { total += x }
         guard total >= 2 else { return 0 }
@@ -326,7 +337,8 @@ public enum RulesV2: LifeRules {
         switch a {
         case .gather:
             // Most gathering comes to nothing you'd notice; sometimes it leaves something behind.
-            if s.rng.unit() < 0.2 {
+            // A grazer is mostly eating, so it leaves less than a collecting larva.
+            if s.rng.unit() < (phase(s) >= .juvenile ? 0.1 : 0.2) {
                 makeTrace(s.rng.unit() < 0.7 ? .pebble : .nest, in: &s)
                 reward += 0.05
             }
@@ -386,8 +398,13 @@ public enum RulesV2: LifeRules {
         let boredom = mind.boredom
         let recent = mind.recent
         let faceFamiliarity = mind.percept(.presence, "face")?.familiarity ?? 0
+        let stage = phase(s)
+        let hunger = hunger(s)
+        let light = s.world?.light ?? 0
+        let food = s.world?.patches.map(\.biomass).max() ?? 0
 
         func utility(_ a: Activity) -> Double? {
+            guard can(a, at: stage) else { return nil }
             if a.needsCompany && !present {
                 // Waiting by the glass near a time you usually come. Only watching; it never
                 // approaches someone who isn't there.
@@ -450,6 +467,11 @@ public enum RulesV2: LifeRules {
             }
             if a == .explore { u += 0.25 * boredom }
             if a == .play { u += 0.15 * boredom * (0.5 + t.playfulness) }
+
+            // Its body and its world: a cell turns toward light; a hungry grazer goes for food.
+            if a == .explore && stage == .cell { u += 0.15 * light }
+            // Hunger pulls it to graze only where there is something to eat; otherwise it roams.
+            if a == .gather && stage >= .juvenile { u += (0.5 * hunger + 0.1) * M.smoothstep(0.05, 0.4, food) }
             return u
         }
 
@@ -476,6 +498,7 @@ public enum RulesV2: LifeRules {
         if chosen == .sleep && night { noteFirst(.nightSleep, in: &s) }
         let (lo, hi) = duration(chosen, night: night)
         begin(chosen, until: s.tick + lo + Int64(s.rng.unit() * Double(hi - lo)), in: &s)
+        if chosen == .gather || chosen == .build { pickPatch(for: chosen, in: &s) }
     }
 
     private static func duration(_ a: Activity, night: Bool) -> (Int64, Int64) {
@@ -498,6 +521,8 @@ public enum RulesV2: LifeRules {
         s.activityEndTick = end
         s.activityStartValence = s.pressures.valence
         if s.mind == nil { s.mind = Mind() }
+        // Heading somewhere only while gathering or building (`choose` picks the patch).
+        if a != .gather && a != .build { s.world?.target = nil }
         // Only changes of activity make a sequence; carrying on doesn't.
         if s.mind!.recent.last != a {
             s.mind!.recent.append(a)
@@ -506,19 +531,19 @@ public enum RulesV2: LifeRules {
     }
 
     /// Ends the current activity now; the next step picks a new one.
-    private static func interrupt(_ s: inout CreatureState) {
+    static func interrupt(_ s: inout CreatureState) {
         s.activityEndTick = s.tick
     }
 
     // MARK: Events
 
     public static func apply(_ event: Event, to s: inout CreatureState, genome: Genome) {
-        if s.mind == nil { s.mind = Mind() }
+        ensure(&s, genome: genome)
         let t = genome.temperament
         switch event {
         case .migrated:
-            // Coming from an older rule version: it starts with an empty mind and its nature
-            // otherwise unchanged. (`Life` applies this under the new rules.)
+            // Coming from an older rule version: `ensure` gave it an empty mind, a world, and
+            // growth seeded from its age and life so far. Its nature is otherwise unchanged.
             return
 
         case .sensed(let sense):
@@ -574,6 +599,7 @@ public enum RulesV2: LifeRules {
             s.adjustHabit(a, by: 0.15 * (0.5 + t.learning))
             s.pressures.valence = M.clamp(s.pressures.valence + 0.05)
             s.bond.familiarity += 0.004 * (1 - s.bond.familiarity)
+            s.growth!.care += 0.01
             associate(tone: 0.7, in: &s, genome: genome)
 
         case .clock(let offset):
@@ -664,6 +690,7 @@ public enum RulesV2: LifeRules {
         s.bond.trust = M.clamp(s.bond.trust)
         s.bond.familiarity = M.clamp(s.bond.familiarity)
 
+        worldTouched(touch, gentle: tone > 0, in: &s)
         if tone != 0 { associate(tone: tone, in: &s, genome: genome) }
     }
 
@@ -909,9 +936,11 @@ public enum RulesV2: LifeRules {
         s.wants = w
 
         // It just happened alongside a treatment: take on some of that feeling.
-        if let at = s.mind!.lastTreatmentTick, s.tick - at <= afterTreatmentWindow {
+        if let at = s.mind!.lastTreatmentTick, s.tick - at <= afterTreatmentWindow, phase(s) >= .juvenile {
             learn(i, tone: s.mind!.lastTreatmentTone, in: &s, genome: genome)
         }
+
+        worldFeels(Sense(ch, kind, level: lv), gain: g, in: &s, genome: genome)
 
         // Habituation: each exposure makes it more familiar.
         s.mind!.percepts[i].familiarity += 0.2 * (1 - familiarity)
@@ -982,6 +1011,8 @@ public enum RulesV2: LifeRules {
     private static func associate(tone: Double, in s: inout CreatureState, genome: Genome) {
         s.mind!.lastTreatmentTick = s.tick
         s.mind!.lastTreatmentTone = tone
+        // Learning likes comes with being a juvenile.
+        guard phase(s) >= .juvenile else { return }
         for c in s.mind!.current where s.tick - c.tick <= cooccurrenceWindow {
             if let i = s.mind!.percepts.firstIndex(where: { $0.channel == c.channel && $0.kind == c.kind }) {
                 learn(i, tone: tone, in: &s, genome: genome)
@@ -1002,7 +1033,7 @@ public enum RulesV2: LifeRules {
     private static let memoryCapacity = 300
     private static let traceCapacity = 12
 
-    private static func remember(_ kind: MemoryItem.Kind, salience: Double, pinned: Bool = false, in s: inout CreatureState) {
+    static func remember(_ kind: MemoryItem.Kind, salience: Double, pinned: Bool = false, in s: inout CreatureState) {
         s.memories.append(
             MemoryItem(id: s.nextID, tick: s.tick, kind: kind, salience: M.clamp(salience), pinned: pinned))
         s.nextID += 1
@@ -1030,10 +1061,17 @@ public enum RulesV2: LifeRules {
     }
 
     private static func makeTrace(_ kind: Trace.Kind, in s: inout CreatureState) {
+        var x = 0.1 + 0.8 * s.rng.unit()
+        var y = 0.55 + 0.35 * s.rng.unit()
+        // Left near the patch it went to, where it becomes substrate.
+        if let patch = s.world?.targetPatch {
+            x = M.clamp(patch.x + 0.2 * (x - 0.5), 0.05, 0.95)
+            y = M.clamp(patch.y + 0.15 * (y - 0.725), 0.5, 0.95)
+        }
         let trace = Trace(
-            id: s.nextID, tick: s.tick, kind: kind,
-            x: 0.1 + 0.8 * s.rng.unit(), y: 0.55 + 0.35 * s.rng.unit(),
+            id: s.nextID, tick: s.tick, kind: kind, x: x, y: y,
             variant: s.rng.next(), madeAlone: !s.userPresent)
+        enrich(nearX: x, y: y, in: &s)
         s.nextID += 1
         s.traces.append(trace)
         if s.traces.count > traceCapacity { s.traces.removeFirst() }

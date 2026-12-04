@@ -127,6 +127,8 @@ public struct MemoryItem: Codable, Equatable, Sendable, Identifiable {
         case scare
         /// The first time it sensed this kind of thing (rule versions from 2 on).
         case firstSensed(channel: Sense.Channel, kind: String)
+        /// It grew into a new phase (rule versions from 2 on).
+        case grew(Phase)
     }
 
     public var id: Int64
@@ -194,6 +196,10 @@ public struct CreatureState: Codable, Equatable, Sendable {
     /// What rule versions from 2 on add. Nil under RulesV1; a nil optional is skipped when
     /// encoding, so V1 fingerprints and files are unchanged. Keep it the last property.
     public var mind: Mind?
+    /// Growing up (rule versions from 2 on). Nil under RulesV1, like `mind`.
+    public var growth: Growth?
+    /// Its world (rule versions from 2 on). Nil under RulesV1, like `mind`.
+    public var world: World?
 
     public func has(_ first: First) -> Bool { firsts.contains(first) }
 

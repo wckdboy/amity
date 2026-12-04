@@ -10,6 +10,8 @@ public enum LifeError: Error, Equatable, Sendable {
     case sensesNotSupported(ruleVersion: Int)
     /// A sense with an invalid kind or level (see `Sense.isValid`). It was not recorded.
     case invalidSense(Sense)
+    /// A sense it can't perceive yet at this phase of its growth. It was not recorded.
+    case senseNotYetPerceived(Sense.Channel, phase: Phase)
 }
 
 /// A state at a known point in the log, so loading doesn't replay a whole life.
@@ -77,6 +79,7 @@ public struct Life: Sendable {
             throw LifeError.logOutOfOrder(index: i)
         }
         // The rule version in effect before each event, checking every migration on the way.
+        // (A log with an impossible migration is refused outright: it is not a life.)
         var versions: [Int] = []
         versions.reserveCapacity(log.count + 1)
         var version = ruleVersion
@@ -94,11 +97,16 @@ public struct Life: Sendable {
         let usable = snapshot.flatMap { Self.isConsistent($0, with: log, versions: versions) ? $0 : nil }
         var state = usable?.state ?? born.initialState(genome: genome, moment: moment)
         let start = usable?.logCount ?? 0
-        var rules = try Rules.forVersion(versions[start])
+        var current = versions[start]
         for e in log.dropFirst(start) {
-            Self.advanceExactly(&state, to: e.tick, genome: genome, rules: rules)
-            if case .migrated(let target) = e.event { rules = try Rules.forVersion(target) }
-            rules.apply(e.event, to: &state, genome: genome)
+            // Exactly what `record` does. An event it would have refused (only possible in a
+            // hand-edited log) changes nothing, as if it had never been recorded.
+            if case .success(let (next, version)) = Self.attempt(
+                e.event, at: e.tick, state: state, version: current, genome: genome)
+            {
+                state = next
+                current = version
+            }
         }
         self.init(
             genome: genome, moment: moment, derivationVersion: derivationVersion,
@@ -130,28 +138,11 @@ public struct Life: Sendable {
     ///   `thoughtReferencesMissingMemories`.
     @discardableResult
     public mutating func record(_ event: Event, at tick: Int64) throws -> LoggedEvent {
-        switch event {
-        case .migrated(let target):
-            try Self.checkMigration(from: effectiveRuleVersion, to: target)
-        case .sensed(let sense):
-            guard effectiveRuleVersion >= 2 else {
-                throw LifeError.sensesNotSupported(ruleVersion: effectiveRuleVersion)
-            }
-            guard sense.isValid else { throw LifeError.invalidSense(sense) }
-        default:
-            break
-        }
         let at = max(tick, state.tick, log.last?.tick ?? 0)
-        // Advance a copy: whether a thought's memories still exist is only known at its tick.
-        var next = state
-        Self.advanceExactly(&next, to: at, genome: genome, rules: rules)
-        if case .imagined(let thought) = event {
-            let missing = thought.memoryRefs.filter { next.memory(id: $0) == nil }
-            if !missing.isEmpty { throw LifeError.thoughtReferencesMissingMemories(missing) }
-        }
-        // Nothing can be refused from here on.
-        if case .migrated(let target) = event { effectiveRuleVersion = target }
-        rules.apply(event, to: &next, genome: genome)
+        let (next, version) = try Self.attempt(
+            event, at: at, state: state, version: effectiveRuleVersion, genome: genome
+        ).get()
+        effectiveRuleVersion = version
         state = next
         let logged = LoggedEvent(tick: at, event: event)
         log.append(logged)
@@ -163,6 +154,49 @@ public struct Life: Sendable {
     @discardableResult
     public mutating func migrate(toRules version: Int, at tick: Int64) throws -> LoggedEvent {
         try record(.migrated(toRules: version), at: tick)
+    }
+
+    /// Whether the current rules would take `channel` in now (rule version and phase of growth).
+    /// The app can ask this before sending a sense; `record` refuses one that isn't.
+    public func perceives(_ channel: Sense.Channel) -> Bool {
+        rules.refusal(of: .sensed(Sense(channel, "probe")), in: state) == nil
+    }
+
+    /// Lands `event` at `tick` on a copy of `state`, or says why it is refused. Shared by `record`
+    /// and replay so they can't disagree. Nothing is changed on refusal: time only passes on the
+    /// copy (an event lands exactly on its tick, which can split a hibernation hour).
+    private static func attempt(
+        _ event: Event, at tick: Int64, state: CreatureState, version: Int, genome: Genome
+    ) -> Result<(CreatureState, Int), LifeError> {
+        do {
+            var rules = try Rules.forVersion(version)
+            var newVersion = version
+            if case .migrated(let target) = event {
+                try checkMigration(from: version, to: target)
+                newVersion = target
+            }
+            // Static checks first: they don't need time to pass.
+            if case .sensed(let sense) = event {
+                if let refused = rules.refusal(of: event, in: state), case .sensesNotSupported = refused {
+                    throw refused
+                }
+                guard sense.isValid else { throw LifeError.invalidSense(sense) }
+            }
+            var next = state
+            advanceExactly(&next, to: tick, genome: genome, rules: rules)
+            if let refused = rules.refusal(of: event, in: next) { throw refused }
+            if case .imagined(let thought) = event {
+                let missing = thought.memoryRefs.filter { next.memory(id: $0) == nil }
+                if !missing.isEmpty { throw LifeError.thoughtReferencesMissingMemories(missing) }
+            }
+            if newVersion != version { rules = try Rules.forVersion(newVersion) }
+            rules.apply(event, to: &next, genome: genome)
+            return .success((next, newVersion))
+        } catch let error as LifeError {
+            return .failure(error)
+        } catch {
+            preconditionFailure("only LifeError is thrown here: \(error)")
+        }
     }
 
     private static func checkMigration(from current: Int, to target: Int) throws {
@@ -190,7 +224,11 @@ public struct Life: Sendable {
             s.habits.count == Activity.allCases.count,
             // Rule versions from 2 on keep a mind; version 1 never has one.
             (s.mind != nil) == (versions[n] >= 2),
-            s.mind?.isWellFormed ?? true
+            (s.growth != nil) == (versions[n] >= 2),
+            (s.world != nil) == (versions[n] >= 2),
+            s.mind?.isWellFormed ?? true,
+            s.growth?.isWellFormed ?? true,
+            s.world?.isWellFormed ?? true
         else { return false }
         if n > 0 && s.tick < log[n - 1].tick { return false }
         if n < log.count && s.tick > log[n].tick { return false }

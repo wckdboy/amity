@@ -79,19 +79,70 @@ enum Scenario {
             .map(\.element)
     }
 
-    /// The scripted life with senses, born under RulesV2.
+    /// Records `event` only if the creature can take it in now, as the app does: senses it can't
+    /// perceive yet (rule version or phase of growth) are not sent.
+    static func offer(_ event: Event, at tick: Int64, to life: inout Life) throws {
+        if case .sensed(let sense) = event {
+            var probe = life
+            probe.advance(to: tick)
+            guard probe.perceives(sense.channel) else { return }
+        }
+        try life.record(event, at: tick)
+    }
+
+    /// Raises a Phren with daily visits and care for `days` days: strokes, holding, praise, and
+    /// whatever it can sense (room light, a face, music, rain). Ends with the person there.
+    static func raise(_ moment: Moment = dusk, rules: any LifeRules.Type = RulesV2.self, days: Int = 9) throws -> Life {
+        var life = Life.hatch(from: moment, rules: rules)
+        for i in 0..<4 { try life.record(.touch(Touch(.stroke, strength: 0.7)), at: Int64(60 + 60 * i)) }
+        try life.record(.touch(Touch(.hold, strength: 0.5)), at: 300)
+        try life.record(.sessionEnded, at: 1800)
+        for d in 0..<Int64(days) {
+            let v = d * day + 17 * hour  // late morning, local time
+            try life.record(.sessionBegan, at: v)
+            try offer(.sensed(Sense(.light, "room", level: 0.6)), at: v + 10, to: &life)
+            try offer(.sensed(Sense(.presence, "face", level: 0.8)), at: v + 20, to: &life)
+            try offer(.sensed(Sense(.sound, "music", level: 0.5)), at: v + 30, to: &life)
+            for i in 0..<4 { try life.record(.touch(Touch(.stroke, strength: 0.7)), at: v + 60 + 60 * Int64(i)) }
+            try life.record(.touch(Touch(.hold, strength: 0.5)), at: v + 400)
+            try life.record(.praise, at: v + 500)
+            try offer(.sensed(Sense(.weather, d % 3 == 0 ? "rain" : "clear", level: 0.4)), at: v + 600, to: &life)
+            try life.record(.sessionEnded, at: v + 1800)
+        }
+        try life.record(.sessionBegan, at: Int64(days) * day + 17 * hour)
+        return life
+    }
+
+    /// A RulesV2 Phren raised to a juvenile (cached: raising takes a moment).
+    static let juvenile: Life = try! raise()
+    static let raisedQuietRoom: Life = try! raise(quietRoom)
+    static let raisedV1: Life = try! raise(rules: RulesV1.self)
+    static let raisedQuietRoomV1: Life = try! raise(quietRoom, rules: RulesV1.self)
+
+    static func raised(_ moment: Moment, _ rules: any LifeRules.Type) -> Life {
+        switch (moment == dusk, rules.version) {
+        case (true, 1): raisedV1
+        case (false, 1): raisedQuietRoomV1
+        case (true, _): juvenile
+        case (false, _): raisedQuietRoom
+        }
+    }
+
+    /// The scripted life with senses, born under RulesV2: raised to a juvenile, then the sensed
+    /// script on top, nine more days. Senses it can't perceive yet are not sent.
     static func liveSensing(_ moment: Moment = dusk, end: Int64 = 9 * day) throws -> Life {
-        var life = Life.hatch(from: moment, rules: RulesV2.self)
+        var life = moment == dusk ? juvenile : try raise(moment)
+        let t0 = life.state.tick
         let first = life.state.memories[0].id
         for (tick, event) in sensedScript(firstMemoryID: first) {
-            try life.record(event, at: tick)
+            try offer(event, at: t0 + tick, to: &life)
         }
-        life.advance(to: end)
+        life.advance(to: t0 + end)
         return life
     }
 
     /// The RulesV1 scripted life up to day 3, then migrated to RulesV2 and living on with senses.
-    /// Like the app, it only sends senses once the creature's rules perceive them.
+    /// Like the app, it only sends senses the creature can perceive.
     static func liveMigrated(end: Int64 = 9 * day) throws -> Life {
         var life = Life.hatch(from: dusk, rules: RulesV1.self)
         let first = life.state.memories[0].id
@@ -100,8 +151,7 @@ enum Scenario {
             if tick >= migrationTick && life.effectiveRuleVersion == 1 {
                 try life.migrate(toRules: 2, at: migrationTick)
             }
-            if case .sensed = event, life.effectiveRuleVersion < 2 { continue }
-            try life.record(event, at: tick)
+            try offer(event, at: tick, to: &life)
         }
         life.advance(to: end)
         return life
