@@ -6,7 +6,6 @@ import UIKit
 struct HatchView: View {
     @Environment(Store.self) private var store
     @State private var showingCamera = false
-    @State private var breathe = false
 
     private var cameraAvailable: Bool {
         UIImagePickerController.isSourceTypeAvailable(.camera)
@@ -15,17 +14,12 @@ struct HatchView: View {
     var body: some View {
         VStack(spacing: 28) {
             Spacer()
-            Circle()
-                .fill(
-                    RadialGradient(
-                        colors: [.white.opacity(0.35), .white.opacity(0.05), .clear],
-                        center: .center, startRadius: 4, endRadius: 90)
-                )
-                .frame(width: 180, height: 180)
-                .scaleEffect(breathe ? 1.06 : 0.94)
-                .animation(.easeInOut(duration: 3.2).repeatForever(), value: breathe)
-                .onAppear { breathe = true }
-                .accessibilityHidden(true)
+            // The egg: a clear membrane with a larva curled inside, turning in its sleep.
+            TimelineView(.animation) { timeline in
+                World.egg(side: 220, time: timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 3600))
+            }
+            .frame(width: 220, height: 220)
+            .accessibilityHidden(true)
             Text("Show it a moment.")
                 .font(.footnote)
                 .foregroundStyle(.white.opacity(0.6))
