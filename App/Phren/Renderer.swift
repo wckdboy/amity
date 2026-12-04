@@ -492,8 +492,11 @@ final class Renderer {
                 let p0 = raw[max(i - 1, 0)], p1 = raw[i], p2 = raw[i + 1], p3 = raw[min(i + 2, raw.count - 1)]
                 for k in 0..<3 {
                     let u = Float(k) / 3, u2 = u * u, u3 = u2 * u
-                    let a = 2 * p1 + (p2 - p0) * u
-                    let b = (2 * p0 - 5 * p1 + 4 * p2 - p3) * u2 + (3 * p1 - p0 - 3 * p2 + p3) * u3
+                    // Split into typed steps: as one expression it is too slow to type-check on CI.
+                    let a: SIMD3<Float> = 2 * p1 + (p2 - p0) * u
+                    let c2: SIMD3<Float> = 2 * p0 - 5 * p1 + 4 * p2 - p3
+                    let c3: SIMD3<Float> = 3 * p1 - p0 - 3 * p2 + p3
+                    let b: SIMD3<Float> = c2 * u2 + c3 * u3
                     smooth.append(0.5 * (a + b))
                 }
             }
