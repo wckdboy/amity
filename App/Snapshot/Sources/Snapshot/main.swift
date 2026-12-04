@@ -9,7 +9,12 @@ import simd
 // Usage: Snapshot <out-dir> <metallib> [name]
 // Writes <name>.png (four states), .close.png (close-up with depth of field), .sleep.png,
 // .strip.png (motion), .pulse.png (one beat), .touch.png, .genomes.png (six adults),
-// .growth.png (maturity 0 to 5) and .egg.png (the hatch screen's egg).
+// .growth.png (maturity 0 to 5), .life.png (a real RulesV2 life from hatching to day 400),
+// .world.png (summer, winter, grazed, lush), .tilt.png (the phone tilted and shaken) and
+// .egg.png (the hatch screen's egg).
+//
+// The adult sheets use RulesV1 lives, which do not grow and so show the adult form; the life
+// sheet uses real RulesV2 lives.
 
 let args = CommandLine.arguments
 let outDir = URL(fileURLWithPath: args[1], isDirectory: true)
@@ -33,9 +38,10 @@ let phone = Moment(
               .init(hue: 0.07, saturation: 0.466, brightness: 0.562, weight: 0.19)],
     brightness: 0.519, loudness: nil)
 
-/// A life that has been away and come back: awake, two days old, with some traces.
-func awake(from m: Moment) -> Life {
-    var life = Life.hatch(from: m)
+/// A life that has been away and come back: awake, two days old, with some traces. RulesV1 unless
+/// asked, so it is a grown medusa.
+func awake(from m: Moment, rules: any LifeRules.Type = RulesV1.self) -> Life {
+    var life = Life.hatch(from: m, rules: rules)
     try! life.record(.sessionEnded, at: 60)
     life.advance(to: 2 * 86_400 - 3 * 3600)
     try! life.record(.sessionBegan, at: 2 * 86_400 - 3 * 3600)
@@ -71,10 +77,10 @@ final class Offscreen {
         return t
     }
 
-    func frame(life: Life, body: BodyModel, w: Int, h: Int, wait: Bool = true) -> MTLTexture {
+    func frame(state: CreatureState, genome: Genome, body: BodyModel, w: Int, h: Int, wait: Bool = true) -> MTLTexture {
         let t = target(w, h)
         let cb = renderer.makeCommandBuffer()!
-        renderer.encode(cb, life: life, body: body, output: t)
+        renderer.encode(cb, state: state, genome: genome, body: body, output: t)
         cb.commit()
         if wait { cb.waitUntilCompleted() }
         return t
@@ -95,15 +101,18 @@ final class Offscreen {
 
 @MainActor
 final class Sim {
-    let life: Life
+    /// The creature's state; tools may stage a copy (the world sheet does), the body only reads it.
+    var state: CreatureState
+    let genome: Genome
     let body: BodyModel
     var date = Date(timeIntervalSince1970: 0)
 
-    init(_ life: Life, seed: UInt64 = 7, maturity: Double = 3.5, framing: Float = 0) {
-        self.life = life
+    init(_ life: Life, seed: UInt64 = 7, maturity: Double? = nil, framing: Float = 0) {
+        state = life.state
+        genome = life.genome
         body = BodyModel(seed: seed)
         body.aspect = Float(phoneSize.w) / Float(phoneSize.h)
-        body.maturity = maturity
+        body.maturityOverride = maturity
         body.framing = framing
     }
 
@@ -112,7 +121,7 @@ final class Sim {
         for i in 0..<n {
             date += 1.0 / 60
             body.finger = touch?(Double(i) / 60)
-            body.update(to: date, state: life.state, genome: life.genome)
+            body.update(to: date, state: state, genome: genome)
         }
     }
 
@@ -131,7 +140,7 @@ final class Sim {
 /// Renders full frames at phone resolution, or a square crop around the creature (for framed shots).
 @MainActor
 func shot(_ o: Offscreen, _ s: Sim, square: Bool = false) -> CGImage {
-    let t = o.frame(life: s.life, body: s.body, w: phoneSize.w, h: phoneSize.h)
+    let t = o.frame(state: s.state, genome: s.genome, body: s.body, w: phoneSize.w, h: phoneSize.h)
     guard square else { return o.image(t) }
     let c = s.screen(s.body.position - SIMD3<Float>(0, s.body.bell.R * 0.5, 0))
     let side = phoneSize.w
@@ -164,9 +173,9 @@ MainActor.assumeIsolated {
     let o = try! Offscreen(library: libURL)
     print("MetalFX:", o.renderer.renderScale < 1 ? "requested" : "off")
 
-    let hatched = Life.hatch(from: phone)
+    let hatched = Life.hatch(from: phone, rules: RulesV1.self)
     let awakeLife = awake(from: phone)
-    var asleep = Life.hatch(from: phone)
+    var asleep = Life.hatch(from: phone, rules: RulesV1.self)
     try! asleep.record(.sessionEnded, at: 60)
     asleep.advance(to: 2 * 86_400)
     let other = awake(from: moment([0.78, 0.45, 0.33], unix: 1_796_440_000))
@@ -181,13 +190,13 @@ MainActor.assumeIsolated {
     for scale: Float in [1.0, 0.67] {
         o.renderer.renderScale = scale
         let timed = Sim(awakeLife); timed.run(3)
-        for _ in 0..<30 { _ = o.frame(life: timed.life, body: timed.body, w: phoneSize.w, h: phoneSize.h) }
+        for _ in 0..<30 { _ = o.frame(state: timed.state, genome: timed.genome, body: timed.body, w: phoneSize.w, h: phoneSize.h) }
         o.renderer.timing.reset()
         for _ in 0..<240 {
             timed.run(1.0 / 60)
-            _ = o.frame(life: timed.life, body: timed.body, w: phoneSize.w, h: phoneSize.h, wait: false)
+            _ = o.frame(state: timed.state, genome: timed.genome, body: timed.body, w: phoneSize.w, h: phoneSize.h, wait: false)
         }
-        _ = o.frame(life: timed.life, body: timed.body, w: phoneSize.w, h: phoneSize.h)
+        _ = o.frame(state: timed.state, genome: timed.genome, body: timed.body, w: phoneSize.w, h: phoneSize.h)
         let g = o.renderer.timing.summary
         print(String(format: "GPU frame at %dx%d (render scale %.2f, MetalFX %@): median %.2f ms, p95 %.2f ms",
                      phoneSize.w, phoneSize.h, scale, o.renderer.usesMetalFX ? "on" : "off", g.median, g.p95))
@@ -285,10 +294,112 @@ MainActor.assumeIsolated {
     // Growth: planula, ephyra, young medusa, medusa, elder; the same genome, densely sampled.
     var growth: [CGImage] = []
     for mt in [0.0, 0.5, 0.9, 1.1, 1.4, 1.7, 2.0, 2.3, 2.6, 3.0, 3.5, 4.0, 4.5, 5.0] {
-        let g = Sim(awakeLife, framing: 0.85); g.body.maturity = mt; g.run(4)
+        let g = Sim(awakeLife, maturity: mt, framing: 0.85); g.run(4)
         growth.append(shot(o, g, square: true))
     }
     sheet(growth, columns: 7, scale: 0.25, to: out(".growth"))
+
+    // A real life (RulesV2): hatched as a cell, then lived day by day: mornings of light, music
+    // and touch, a face now and then, and walks; rendered at days 0, 1, 5, 20, 60 and 400.
+    var life = Life.hatch(from: phone)
+    var lifeFrames: [CGImage] = []
+    var lifeFull: [CGImage] = []
+    var day = 0
+    func live(until last: Int) {
+        while day < last {
+            let base = Int64(day) * 86_400
+            var t = base + 8 * 3600
+            func at(_ e: Event) { _ = try? life.record(e, at: t); t += 30 }
+            func sense(_ c: Sense.Channel, _ k: String, _ l: Double) {
+                if life.perceives(c, at: t) { at(.sensed(Sense(c, k, level: l))) }
+            }
+            at(.sessionBegan)
+            sense(.light, "bright", 0.8)
+            sense(.presence, "face", 0.7)
+            if day % 2 == 0 { sense(.sound, "music", 0.6) }
+            for i in 0..<5 { at(.touch(Touch(i % 3 == 2 ? .hold : .stroke, strength: 0.6))) }
+            if day % 3 == 0 { sense(.motion, "walking", 0.5) }
+            t += 1200
+            at(.sessionEnded)
+            life.advance(to: base + 86_400)
+            day += 1
+        }
+    }
+    for d in [0, 1, 5, 20, 60, 400] {
+        live(until: d)
+        let wake = life
+        var shown = wake
+        _ = try? shown.record(.sessionBegan, at: shown.state.tick + 60)
+        shown.advance(to: shown.state.tick + 600)
+        let g = shown.state.growth
+        print(String(format: "day %3d: maturity %.2f phase %@ size %.2f tentacles %.2f organs %d pigment %.2f vivid %.2f",
+                     d, g?.maturity ?? -1, "\(g?.phase ?? .cell)", g?.form.size ?? 0, g?.form.tentacleLength ?? 0,
+                     g?.form.organs ?? 0, g?.form.pigment ?? 0, g?.form.combVividness ?? 0))
+        let sim = Sim(shown, seed: 21, framing: 0.85); sim.run(4)
+        lifeFrames.append(shot(o, sim, square: true))
+        let wide = Sim(shown, seed: 21); wide.run(4)
+        lifeFull.append(shot(o, wide))
+        life = wake
+    }
+    sheet(lifeFrames, columns: 6, scale: 0.3, to: out(".life"))
+    sheet(lifeFull, columns: 6, scale: 0.22, to: out(".life.wide"))
+
+    // Its world: high summer and deep winter (a long absence), a grazed world and a lush one.
+    // Summer and winter are real lives; grazed and lush stage the same 60-day life's patches.
+    func lived(_ m: Moment, days: Int) -> Life {
+        var l = Life.hatch(from: m)
+        for d in 0..<days {
+            let base = Int64(d) * 86_400
+            _ = try? l.record(.sessionBegan, at: base + 9 * 3600)
+            _ = try? l.record(.sensed(Sense(.light, "sun", level: 0.9)), at: base + 9 * 3600 + 30)
+            _ = try? l.record(.touch(Touch(.stroke, strength: 0.6)), at: base + 9 * 3600 + 60)
+            _ = try? l.record(.sessionEnded, at: base + 9 * 3600 + 900)
+            l.advance(to: base + 86_400)
+        }
+        return l
+    }
+    let summerMoment = Moment(unixTime: 1_781_000_000, utcOffsetSeconds: 7200, palette: phone.palette, brightness: 0.6, loudness: nil)
+    let winterMoment = Moment(unixTime: 1_797_000_000, utcOffsetSeconds: 3600, palette: phone.palette, brightness: 0.4, loudness: nil)
+    var summer = lived(summerMoment, days: 40)
+    _ = try? summer.record(.sessionBegan, at: summer.state.tick + 60); summer.advance(to: summer.state.tick + 600)
+    var winter = lived(winterMoment, days: 40)
+    winter.advance(to: winter.state.tick + 12 * 86_400)
+    _ = try? winter.record(.sessionBegan, at: winter.state.tick + 60); winter.advance(to: winter.state.tick + 300)
+    print(String(format: "summer: season %.2f winter %.2f light %.2f | winter: season %.2f winter %.2f light %.2f",
+                 summer.state.world?.season ?? -1, summer.state.world?.winter ?? -1, summer.state.world?.light ?? -1,
+                 winter.state.world?.season ?? -1, winter.state.world?.winter ?? -1, winter.state.world?.light ?? -1))
+    var worldShots: [CGImage] = []
+    for l in [summer, winter] { let s = Sim(l, seed: 5); s.run(4); worldShots.append(shot(o, s)) }
+    for lush in [false, true] {
+        let s = Sim(summer, seed: 5)
+        if var w = s.state.world {
+            for i in w.patches.indices {
+                w.patches[i].biomass = lush ? 0.9 : 0.12
+                w.patches[i].pressure = lush ? 0 : 0.9
+                w.patches[i].substrate = lush ? 0.8 : 0.05
+            }
+            s.state.world = w
+        }
+        s.run(4)
+        worldShots.append(shot(o, s))
+    }
+    sheet(worldShots, scale: 0.35, to: out(".world"))
+
+    // Tilt: the phone level, tipped right, held, tipped back and left, then shaken.
+    let tl = Sim(summer, seed: 9, framing: 0.3); tl.run(3)
+    var tilts: [CGImage] = []
+    let poses: [(SIMD3<Double>, Double, Double)] = [
+        (SIMD3(0, -0.8, -0.6), 0, 0), (SIMD3(0.5, -0.65, -0.55), 0, 0.5), (SIMD3(0.5, -0.65, -0.55), 0, 1.5),
+        (SIMD3(-0.45, -0.7, -0.55), 0, 0.5), (SIMD3(0, -0.8, -0.6), 1.2, 0.4), (SIMD3(0, -0.8, -0.6), 0, 2.0),
+    ]
+    tl.body.ambient = Ambient(gravity: SIMD3(0, -0.8, -0.6), shake: 0, loudness: 0, face: false)
+    tl.run(2)
+    for (g, shake, secs) in poses {
+        tl.body.ambient = Ambient(gravity: g, shake: shake, loudness: 0.3, face: false)
+        tl.run(max(secs, 1.0 / 60))
+        tilts.append(shot(o, tl, square: true))
+    }
+    sheet(tilts, scale: 0.3, to: out(".tilt"))
 
     // The egg on the hatch screen, three moments.
     var eggs: [CGImage] = []

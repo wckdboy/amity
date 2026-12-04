@@ -9,7 +9,7 @@ App/Snapshot/render.sh [name]   # writes App/Snapshot/out/<name>*.png and prints
 
 It compiles `App/Phren/Renderer.metal` and `App/Phren/Egg.metal` into one library with
 `xcrun metal` and builds this package. `Sources/Snapshot` holds symlinks to the app's `Body.swift`,
-`Scene.swift`, `Renderer.swift`, `Meshes.swift` and `World.swift`, so what it renders is the app
+`Scene.swift`, `Renderer.swift`, `Meshes.swift`, `Flora.swift` and `World.swift`, so what it renders is the app
 code, not a copy. `main.swift` holds the scenes:
 
 | File | Shows |
@@ -22,6 +22,9 @@ code, not a copy. `main.swift` holds the scenes:
 | `.touch.png` | poke burst and drain-back, stroke, hold, hold release, shake |
 | `.genomes.png` | six adult genomes from different moments |
 | `.growth.png` | maturity 0 to 5: planula, ephyra, young medusa, medusa, elder |
+| `.life.png`, `.life.wide.png` | a real RulesV2 life, hatched as a cell and lived with scripted light, music, touch, a face and walks, at days 0, 1, 5, 20, 60 and 400 |
+| `.world.png` | its world: high summer, deep winter after a long absence (both real lives), then grazed and lush (the same life's patches, staged in the harness) |
+| `.tilt.png` | the phone level, tipped right, held, tipped back and left, shaken, settled |
 | `.egg.png` | the hatch screen's egg (a SwiftUI shader) |
 
 GPU times are taken from `MTLCommandBuffer.gpuStartTime`/`gpuEndTime` over 240 frames at

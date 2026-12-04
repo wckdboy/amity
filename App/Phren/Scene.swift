@@ -9,7 +9,12 @@ import simd
 /// looks down -z. The creature swims in a box around the origin; the seabed lies below.
 enum Water {
     static let seabedY: Float = -4.2
-    static let box = (x: Float(1.5), yLow: Float(-3.1), yHigh: Float(2.8), zNear: Float(1.0), zFar: Float(-2.0))
+    static let box = (x: Float(1.5), yLow: Float(-3.3), yHigh: Float(2.8), zNear: Float(1.0), zFar: Float(-3.2))
+
+    /// A point on the seabed for a scene position (0...1), as traces and flora patches give them.
+    static func floor(x: Double, y: Double) -> SIMD3<Float> {
+        SIMD3<Float>((Float(x) - 0.5) * 3.6, seabedY, -3.5 + Float(y) * 4.5)
+    }
     /// Adult bell radius per unit of `Form.radiusScale`.
     static let sizeUnit: Float = 4.4
 }
@@ -111,7 +116,11 @@ struct FrameUniforms {
     var planula = SIMD4<Float>()     // half-length, radius, spin, 0
     var dof = SIMD4<Float>()         // focus distance, in-focus range, max blur, 0
     var post = SIMD4<Float>()        // bloom strength, exposure, grain, vignette
-    var seabed = SIMD4<Float>()      // y, caustic strength, render scale, 0
+    var seabed = SIMD4<Float>()      // y, caustic strength, render scale, ripple (water ripple + loudness)
+    var worldA = SIMD4<Float>()      // clarity, nutrients, light, season
+    var worldB = SIMD4<Float>()      // winter, ripple, 0, 0
+    var look = SIMD4<Float>()        // pigment, iridescence, softness, gonad lobes
+    var slosh = SIMD4<Float>()       // water offset x, y, turbulence, loudness
 }
 
 enum Color3 {
