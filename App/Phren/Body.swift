@@ -564,13 +564,18 @@ final class BodyModel {
     /// Each contraction is a jet along the axis; a planula glides on its cilia instead.
     private func thrust(dt: Float) {
         let squeeze = max(contraction - lastContraction, 0)
-        velocity += axis * (squeeze * 0.9 * bell.R + Float(stage.planula) * 0.25 * bell.R * dt)
+        // Typed steps: as one expression this is too slow to type-check on CI's compiler.
+        let jet: Float = squeeze * 0.9 * bell.R
+        let glide: Float = Float(stage.planula) * 0.25 * bell.R * dt
+        velocity += axis * (jet + glide)
     }
 
     /// A gentle pull toward its goal between pulses; resting, it sinks very slowly.
     private func intentForce(state: CreatureState) -> SIMD3<Float> {
         guard time > hesitateUntil && state.activity != .sleep else { return SIMD3<Float>(0, -0.04, 0) }
-        return (target - position) * 0.25 * (1 - 0.7 * hold) + SIMD3<Float>(0, -0.02, 0)
+        let pull: Float = 0.25 * (1 - 0.7 * hold)
+        let toward: SIMD3<Float> = (target - position) * pull
+        return toward + SIMD3<Float>(0, -0.02, 0)
     }
 
     /// The water, heavier while held.
