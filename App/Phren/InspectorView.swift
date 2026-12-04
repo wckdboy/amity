@@ -56,6 +56,7 @@ struct InspectorView: View {
                             row("\(m.kind)", String(format: "%.2f%@", m.salience, m.pinned ? " pinned" : ""))
                         }
                     }
+                    DreamSection(life: life)
                     expressionSection
                     Section {
                         ForEach(Sense.Channel.allCases, id: \.self) { channel in

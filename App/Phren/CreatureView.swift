@@ -124,10 +124,12 @@ struct CreatureView: UIViewRepresentable {
             let roomInput = room.frame(body: bodyModel, state: life.state, viewport: size,
                                        dt: min(tick - (lastDraw ?? tick), 0.1))
             lastDraw = tick
-            bodyModel.update(to: now, state: life.state, genome: life.genome)
+            // A dream playing as light, the camera drifting in while it does (DreamKeeper.swift).
+            let shown = store.dreams.show(at: now, life: life, on: bodyModel)
+            bodyModel.update(to: now, state: shown, genome: life.genome)
             express(life: life, ambient: ambient)
             expressive.observe(bodyModel.expression, ambient: ambient, now: now)
-            renderer.encode(commandBuffer, state: life.state, genome: life.genome, body: bodyModel, output: drawable.texture,
+            renderer.encode(commandBuffer, state: shown, genome: life.genome, body: bodyModel, output: drawable.texture,
                             room: roomInput)
             if TestMode.isOn {
                 // The interval between draws: the frame cadence MTKView manages to keep.
