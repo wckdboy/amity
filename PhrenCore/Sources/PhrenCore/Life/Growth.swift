@@ -1,5 +1,8 @@
 /// Where a Phren is on its path from a single cell to an elder (spec, *Growing up*). Names for
 /// regions of one continuous `Growth.maturity`, not levels it is promoted through.
+///
+/// The app draws a jellyfish and maps these to the cnidarian life cycle: cell = planula,
+/// larva = ephyra, juvenile = young medusa, adult = medusa, elder = old medusa.
 public enum Phase: Int, Codable, CaseIterable, Comparable, Sendable {
     /// Hatching to about a day: one luminous cell.
     case cell
@@ -23,22 +26,33 @@ public enum Phase: Int, Codable, CaseIterable, Comparable, Sendable {
 
 /// How its body has developed: the genome's tendencies bent by how it lived. For the app's body
 /// layer to draw. Every value is in [0, 1] except `organs`.
+///
+/// Names are body-plan neutral and stay as they are (they are part of the fingerprint). How a
+/// medusa body reads each one is given per field.
 public struct Form: Codable, Equatable, Sendable {
     /// 0 round, 1 long and streamlined. Being carried lengthens it.
+    /// Medusa: bell height, from a flat saucer (0) to a tall, deep bell (1).
     public var elongation: Double
     /// Depth of color in its skin. Light deepens it.
+    /// Medusa: color in the bell and oral arms, from glassy clear (0) to richly tinted (1).
     public var pigment: Double
-    /// How vividly its comb rows shimmer; 0 before they appear. Music brightens them.
+    /// How vividly its surface shimmers; 0 before it appears (from the larva on). Music
+    /// brightens it. Medusa: iridescence, the travelling rainbow along the bell margin.
     public var combVividness: Double
-    /// 0 before tentacles appear. Touch lengthens them.
+    /// 0 before tentacles appear (from the juvenile on). Touch lengthens them.
+    /// Medusa: marginal tentacle length, relative to bell diameter.
     public var tentacleLength: Double
     /// How soft and yielding its body is. Touch softens it.
+    /// Medusa: how deeply and slowly the bell flexes with each pulse.
     public var softness: Double
-    /// Size relative to the largest a Phren grows.
+    /// Size relative to the largest a Phren grows. Medusa: bell diameter.
     public var size: Double
-    /// Visible organs, 0 to 6.
+    /// Visible organs, 0 to 6 (from the juvenile on).
+    /// Medusa: gonads, drawn as glowing lobes around the center of the bell (real medusae show
+    /// four; more reads as an older, fuller life).
     public var organs: Int
     /// The patina of age; 0 until it becomes an elder.
+    /// Medusa: a frosted, faintly speckled bell.
     public var patina: Double
 
     public init(
