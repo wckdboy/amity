@@ -507,13 +507,24 @@ fragment float4 ribbonFragment(RibbonOut in [[stage_in]], constant Uniforms &U [
         // middle and at the ruffled edges, lit from above, fading toward the tips.
         // Soft volume: a glowing core across the width, a gently brighter frilled edge, and slow
         // cloud-like variation along it (low frequency, so it never bands).
-        float edge = smoothstep(0.45, 0.95, a) * (1.0 - smoothstep(0.95, 1.0, a));
+        // Each arm is a core (id a multiple of 5) and four wings (`fillRibbons`). A wing's edge
+        // is cut into small crinkled lobes along its length, brightest just inside the cut, with
+        // fine folds running across it: lace, not a band.
+        bool core = fmod(in.id + 0.5, 5.0) < 1.0;
+        float fr = 0.6 * sin(in.along * 31.0 + in.id * 3.1 + t * 0.4) + 0.4 * sin(in.along * 73.0 + in.id * 1.7 - t * 0.3);
+        float lim = core ? 1.0 : 0.72 + 0.26 * fr;
+        float aa = fwidth(a) * 1.5 + 0.01;
+        float inside = 1.0 - smoothstep(lim - aa, lim, a);
+        float edge = smoothstep(lim - 0.4, lim - 0.04, a) * inside;
         float centre = exp(-a * a * 2.5);
+        float fold = 0.5 + 0.5 * sin(in.along * 45.0 + a * 5.0 + in.id * 2.3);
+        fold = fold * fold * fold * inside * (core ? 0.0 : 1.0);
         float cloud = 0.75 + 0.25 * sin(in.along * 7.0 + in.id * 2.1) * sin(in.along * 4.3 - in.id * 1.3);
-        float top = 1.0 - 0.5 * in.along;
-        float3 c = in.color.rgb * (0.35 * centre + 0.9 * edge) * cloud * top;
+        float top = 1.0 - 0.55 * in.along;
+        float coreGain = core ? 1.3 : 1.0;
+        float3 c = in.color.rgb * (0.4 * centre * coreGain + 0.9 * edge + 0.3 * fold) * cloud * top;
         c += in.color.rgb * exp(-sq(in.along / 0.3)) * 0.6 * centre;
-        float alpha = (0.08 * centre + 0.2 * edge) * in.alpha * top;
+        float alpha = (0.06 * centre + 0.22 * edge + 0.06 * fold) * in.alpha * top;
         c = dreamCurtain(c, in.along, a, in.id, U, X);
         c = fogged(c, dist, U) * in.alpha;
         return float4(c, alpha);
@@ -629,6 +640,57 @@ float3 gonadGlow(float2 xz, constant Uniforms &U) {
     float3 c = mix(U.hue0.rgb, float3(1.0, 0.92, 0.85), 0.15) * leaf;
     c += mix(U.hue0.rgb, U.hue2.rgb, 0.5) * exp(-sq(r / 0.16)) * 0.5;
     return c;
+}
+
+// How near a ray (o, d) passes to an ellipsoid's centre c, in the ellipsoid's own units (radii r):
+// x 0 through the middle, 1 grazing it; y the ray parameter there.
+float2 ellipsoidPass(float3 o, float3 d, float3 c, float3 r) {
+    float3 oo = (o - c) / r, dd = d / r;
+    float tm = -dot(oo, dd) / max(dot(dd, dd), 1e-6);
+    float3 q = oo + dd * tm;
+    return float2(dot(q, q), tm);
+}
+
+// The inner dome: the stomach and manubrium hanging from the subumbrella under the apex, a milky
+// cap glowing from within with a scalloped lower edge and a brighter skin, and the gonad pouches
+// beneath it. Found by how near the view ray (bell object space) passes, so it has volume from
+// every side and stays inside the jelly. Grows in with the adult.
+float3 innerDome(float3 o, float3 d, constant Uniforms &U) {
+    float R = U.bellA.x, cut = U.bellA.z, iH = U.bellB.y;
+    float grow = smoothstep(2.2, 3.1, U.touch2.z) * (1.0 - U.bellC.y);
+    if (grow < 0.01) { return float3(0.0); }
+    float c = max(U.bellC.x, 0.0);
+    float depth = max(iH - cut, R * 0.2);
+    float b = min(R * 0.22, depth * 0.4) * (1.0 + 0.1 * c);
+    float a = R * 0.42 * (1.0 - 0.12 * c);
+    float yc = cut + depth * 0.62;
+    float3 milk = mix(float3(1.0), U.bellGlow.rgb, 0.3);
+    float3 blush = mix(U.bellGlow.rgb, U.rimColor.rgb, 0.4);
+    float3 col = float3(0.0);
+    float2 cap = ellipsoidPass(o, d, float3(0.0, yc, 0.0), float3(a, b, a));
+    if (cap.x < 1.0) {
+        float3 q = o + d * cap.y;
+        float lam = atan2(q.z, q.x);
+        float scal = 0.5 + 0.5 * cos(lam * 8.0);
+        float lower = yc - b * (0.1 + 0.5 * scal);
+        float keep = smoothstep(lower - R * 0.03, lower + R * 0.03, q.y);
+        float fill = sqrt(1.0 - cap.x);
+        float skin = exp(-sq((cap.x - 0.82) / 0.12));
+        float up = smoothstep(yc - b, yc + b, q.y);
+        col += mix(blush, milk, 0.4 + 0.6 * up) * (0.6 * fill + 0.7 * skin) * keep;
+    }
+    // The pouches: rounded lobes hanging round the stomach under the cap.
+    int n = int(clamp(U.look.w, 0.0, 6.0) + 0.5);
+    for (int i = 0; i < n; i++) {
+        float ang = (float(i) + 0.5) / float(n) * TAU;
+        float3 pc = float3(cos(ang) * R * 0.2, yc - b * 0.95, sin(ang) * R * 0.2);
+        float2 g = ellipsoidPass(o, d, pc, float3(R * 0.13, R * 0.1, R * 0.13) * (0.8 + 0.4 * U.bellE.w));
+        float s = saturate(1.0 - g.x);
+        col += mix(blush, U.rimColor.rgb, 0.3) * s * s * 0.55 * U.bellE.y;
+    }
+    float light = 0.6 + 0.4 * U.mood.y;
+    float gain = grow * (0.55 + 0.3 * U.mood3.w) * (1.0 + 0.35 * c) * (1.0 + 0.3 * U.daylight.y) * light;
+    return col * gain * 1.8;
 }
 
 // MARK: Expression light (the expression lane's one hook; see Expression.swift)
@@ -1051,6 +1113,7 @@ fragment float4 bellFrontFragment(BellOut in [[stage_in]], constant Uniforms &U 
     // Toward the margin the glow takes on the rim's colour: the lavender-to-pink gradient.
     float3 grad = mix(float3(1.0), U.rimColor.rgb * 0.7 + U.bellGlow.rgb * 0.3, smoothstep(0.3, 0.95, in.s) * 0.8);
     c = c * (1.0 - 0.2 * edgeFade) + lantern * grad * lanternGain;
+    c += innerDome(camC, rayC, U);
     // Mesoglea scatters a little light; elders gather a warm patina.
     c += mix(float3(0.7, 0.82, 0.95), U.hue0.rgb, 0.25) * thick * (0.015 + 0.03 * milk) * (0.6 + 0.4 * U.mood3.w);
     float speck = 0.5 + 0.25 * sin(in.object.x * 9.0 + sin(in.object.z * 7.0)) + 0.25 * sin(in.object.z * 11.0 + in.object.y * 5.0);

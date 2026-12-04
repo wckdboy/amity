@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import PhrenCore
 import simd
 
 // Shared by the app and the `App/Snapshot` harness: the camera, the per-frame uniforms the
@@ -31,23 +32,31 @@ struct Camera: Sendable {
     var viewProj: simd_float4x4
     var invViewProj: simd_float4x4
 
-    init(aspect: Float, time: Double, tilt: CGVector, framing: Float, focus: SIMD3<Float>, focusSize: Float = 1) {
+    init(aspect: Float, time: Double, tilt: CGVector, framing: Float, focus: SIMD3<Float>, focusSize: Float = 1,
+         closeness: Float = 0.5) {
         // A nature documentary: a slow orbit and dolly, never still, never fast; the eye a little
         // below the creature and nearly level, so the bell reads in three-quarter view; the frame
-        // composed off-centre with room for its world below. As the creature comes toward the
+        // composed with the bell high and the curtain below. As the creature comes toward the
         // lens the camera swings aside, so an approach is seen from the side, not head-on.
         let t = Float(time)
         let toward = min(max((focus.z + 1.0) / 2.0, 0), 1)
         let orbit = 0.22 * sin(t * 0.021) + 0.1 * sin(t * 0.0071 + 1.7) + 0.55 * toward * (focus.x >= 0 ? -1 : 1)
-        let dolly = 9.6 + 0.7 * sin(t * 0.017 + 0.6) - 1.2 * toward
+        // Portrait: an intimate shot, sized to the creature, so a young one is as present as an
+        // elder: about eight bell radii away, the bell a little over half the frame's width and
+        // its curtain hanging into the lower third. Never nearer than the spring lag of the rig
+        // allows (a dart can't take it out of frame), never farther than the old wide shot.
+        let k = max(focusSize, 0.35)
+        let push = Self.pushIn(t) * (0.3 + 0.7 * closeness)
+        let near = 8.5 * k * (1 - 0.2 * push) * (1 - 0.1 * toward)
+        let dolly = min(max(near, 3.6), 10.4) + 0.35 * sin(t * 0.017 + 0.6)
         let lift = 0.15 * sin(t * 0.013 + 2.1)
         let parallax = SIMD3<Float>(Float(tilt.dx) * 0.9, Float(-tilt.dy) * 0.7, 0)
-        // Look between the creature and the middle of its world, so both are in frame.
+        // Look a little below the bell so the curtain is in frame, leaning a touch toward the
+        // middle of its world, so the seabed's light is still there when it swims low.
         let world = SIMD3<Float>(0, -1.4, -1.2)
-        let wideTarget = world + (focus - world) * 0.55 + SIMD3<Float>(0, 0.2, 0)
-        let wideEye = wideTarget + SIMD3<Float>(sin(orbit) * dolly, -0.35 + lift, cos(orbit) * dolly) + parallax
-        // Close framing scales with the creature, so a planula and an elder both fill the shot.
-        let k = max(focusSize, 0.35)
+        let subject = focus - SIMD3<Float>(0, 1.0 * k, 0)
+        let wideTarget = subject + (world - subject) * 0.12
+        let wideEye = wideTarget + SIMD3<Float>(sin(orbit) * dolly, -0.3 * k + lift, cos(orbit) * dolly) + parallax
         let closeOrbit = orbit * 0.6 + 0.35
         let closeEye = focus + SIMD3<Float>(sin(closeOrbit) * 4.2, 0.25 + lift, cos(closeOrbit) * 4.2) * k + parallax * 0.4
         let closeTarget = focus + SIMD3<Float>(0, -0.45, 0) * k
@@ -59,6 +68,22 @@ struct Camera: Sendable {
         proj = Self.perspective(fovY: fovY, aspect: aspect, near: 0.1, far: 60)
         viewProj = proj * view
         invViewProj = viewProj.inverse
+    }
+
+    /// How far the camera may lean in: far when it is calm (low arousal and unease) or engaged
+    /// (curious), little when it is agitated. Pressures change over minutes, so this never jerks.
+    static func closeness(_ p: Pressures) -> Float {
+        let calm = 1 - max(p.arousal, p.unease)
+        return Float(min(max(max(calm, p.curiosity), 0), 1))
+    }
+
+    /// Now and then, a slow push in: 0 most of the time, easing up to 1 and back over half a
+    /// minute or so, a few times an hour, never on a beat. Two incommensurate slow waves; only
+    /// where both are high does the camera lean in.
+    static func pushIn(_ t: Float) -> Float {
+        let s = 0.5 * (sin(t * 0.029 + 0.4) + sin(t * 0.0113 + 2.2))
+        let x = min(max((s - 0.3) / 0.6, 0), 1)
+        return x * x * (3 - 2 * x)
     }
 
     /// A camera given by its matrices: in the room, ARKit's projection, and its view with the

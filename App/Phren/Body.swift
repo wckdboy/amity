@@ -576,7 +576,7 @@ final class BodyModel {
         feelPhone(dt: dt)
         stepCameraRig(dt: dt)
         camera = cameraOverride ?? Camera(aspect: aspect, time: time, tilt: cameraTilt, framing: rig.framing,
-                                          focus: rig.focus, focusSize: rig.size)
+                                          focus: rig.focus, focusSize: rig.size, closeness: Camera.closeness(state.pressures))
         let p = state.pressures
         let activity = state.activity
         feelLooked(dt: dt)

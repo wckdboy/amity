@@ -73,6 +73,9 @@ final class Renderer {
     // Per-frame scratch, reused so a frame allocates nothing.
     private var smooth: [SIMD3<Float>] = []
     private var scratch: [SIMD3<Float>] = []
+    /// An oral arm's wing spiralled round its chain, and how broadside it is to the lens.
+    private var twisted: [SIMD3<Float>] = []
+    private var facing: [Float] = []
     private var glow: [GlowPoint] = []
 
     // The moment's water: the surface waves, the wake behind the bell, the last touch's vortex.
@@ -179,6 +182,8 @@ final class Renderer {
         }
         smooth.reserveCapacity(256)
         scratch.reserveCapacity(64)
+        twisted.reserveCapacity(256)
+        facing.reserveCapacity(256)
         glow.reserveCapacity(Self.maxSparks)
     }
 
@@ -577,9 +582,6 @@ final class Renderer {
         let winter = world.map { Float($0.winter) } ?? 0
         let ripple = world.map { Float($0.water.ripple) } ?? 0
         U.lightDir = simd_normalize(SIMD3<Float>(0.25, 1, 0.15)).w(0.25 + 1.0 * wLight)
-        let dim = Double(0.5 + 0.6 * wLight)
-        let h1 = g.hues[1]
-        _ = h1
         // Deep saturated blue water, bright up toward the surface, near-black blue at depth.
         // At night, near black: only its glow and the flora's light the water.
         let palette = Palette(hues: g.hues, saturation: g.saturation, dim: Double(0.08 + 0.92 * wLight * wLight))
@@ -684,13 +686,13 @@ final class Renderer {
         let frill = Float(body.form?.frill ?? 0.5)
         let t = Float(body.time)
         let pigment = Float(body.look.pigment)
-        // Smooth a chain with a Catmull-Rom spline, three points per segment.
-        func smoothed(_ raw: [SIMD3<Float>]) -> ArraySlice<SIMD3<Float>> {
+        // Smooth a chain with a Catmull-Rom spline, `per` points per segment.
+        func smoothed(_ raw: [SIMD3<Float>], per: Int = 3) -> ArraySlice<SIMD3<Float>> {
             smooth.removeAll(keepingCapacity: true)
             for i in 0..<raw.count - 1 {
                 let p0 = raw[max(i - 1, 0)], p1 = raw[i], p2 = raw[i + 1], p3 = raw[min(i + 2, raw.count - 1)]
-                for k in 0..<3 {
-                    let u = Float(k) / 3, u2 = u * u, u3 = u2 * u
+                for k in 0..<per {
+                    let u = Float(k) / Float(per), u2 = u * u, u3 = u2 * u
                     // Split into typed steps: as one expression it is too slow to type-check on CI.
                     let a: SIMD3<Float> = 2 * p1 + (p2 - p0) * u
                     let c2: SIMD3<Float> = 2 * p0 - 5 * p1 + 4 * p2 - p3
@@ -704,33 +706,80 @@ final class Renderer {
         }
         if grownO > 0.03 {
             // The oral arms are the hero: a voluminous, ruffled curtain glowing from within. Each
-            // arm is three overlapping frilled ribbons, wide and lobed, so it reads as folds of
-            // tissue with depth rather than a line.
+            // arm is a bright core with four frilled wings spiralling round it, about one and a half
+            // turns down its length and slowly unwinding, each wing narrowing as it turns edge-on
+            // to the lens; so the arm reads as twisting folds of tissue with depth, not a flat band.
+            // (The frilled, crinkled edges themselves are cut in `ribbonFragment`.)
             let palette = Palette(hues: g.hues, saturation: g.saturation, dim: 1)
             let tinted = palette.arm * (0.75 + 0.25 * pigment)
             let armColor = tinted.w(1)
-            let wide = R * (0.17 + 0.07 * frill)
+            let coreColor = (palette.bellGlow * 0.5 + tinted * 0.5).w(1)
+            let wide = R * (0.13 + 0.06 * frill)
+            let reach = R * (0.2 + 0.08 * frill)
+            let turns: Float = 1.2 + 0.6 * frill
+            let basis = body.bell.basis
+            let eye = body.camera.eye
+            let grown: Float = 0.4 + 0.6 * grownO
             for (k, arm) in body.oralArms.enumerated() where arm.points.count > 1 {
-                for layer in 0..<3 {
-                    let phase: Float = Float(k) * 1.9 + Float(layer) * 2.3
-                    let lw: Float = 1.0 - 0.22 * Float(layer)
-                    let id: Float = Float(k * 3 + layer)
-                    w.strand(smoothed(arm.points), kind: 1, id: id, color: armColor, alpha: grownO, width: { f in
-                        let wobble: Float = sin(f * 5.3 + phase) * sin(f * 3.1 - phase * 0.7)
-                        let lobes: Float = 0.7 + 0.3 * wobble
+                let kf = Float(k)
+                let theta = (kf + 0.5) / 4 * 2 * .pi
+                let out0 = basis * SIMD3<Float>(cos(theta), 0, sin(theta))
+                // Drawn a little apart, more toward the tips, so water shows between the arms
+                // and they flare at the bottom. A view only: the chains themselves are unchanged.
+                _ = smoothed(arm.points, per: 4)
+                let n = smooth.count
+                for i in 0..<n {
+                    let f = Float(i) / Float(n - 1)
+                    smooth[i] += out0 * (R * (0.03 + 0.24 * f * f))
+                }
+                let path = smooth[...]
+                let start = path.startIndex
+                // The core: a narrower, brighter column down the arm's middle.
+                w.strand(path, kind: 1, id: Float(k * 5), color: coreColor, alpha: grownO, width: { f in
+                    let ramp: Float = min(f * 6, 1)
+                    let taper: Float = (1 - 0.6 * f) * (0.35 + 0.65 * ramp)
+                    return wide * 0.5 * taper * grown
+                })
+                for layer in 0..<4 {
+                    twisted.removeAll(keepingCapacity: true)
+                    facing.removeAll(keepingCapacity: true)
+                    let phase0: Float = Float(layer) * .pi / 2 + kf * 0.9
+                    let drift: Float = t * 0.12 + kf * 1.3
+                    for i in 0..<n {
+                        let p = path[start + i]
+                        let a = path[start + max(i - 1, 0)], b = path[start + min(i + 1, n - 1)]
+                        let tangent = simd_normalize(b - a + SIMD3<Float>(0, 1e-6, 0))
+                        var nrm: SIMD3<Float> = out0 - tangent * simd_dot(out0, tangent)
+                        nrm = simd_length(nrm) > 1e-4 ? simd_normalize(nrm) : SIMD3<Float>(1, 0, 0)
+                        let bin = simd_cross(tangent, nrm)
+                        let f = Float(i) / Float(n - 1)
+                        let sway: Float = 0.35 * sin(t * 0.21 + f * 3 + kf)
+                        let phi: Float = phase0 + turns * 2 * .pi * f + drift + sway
+                        let radial: SIMD3<Float> = nrm * cos(phi) + bin * sin(phi)
+                        let toward = simd_dot(radial, simd_normalize(eye - p))
+                        // 1 when the wing is broadside to the lens, 0.3 edge-on.
+                        let face: Float = (max(1 - toward * toward, 0)).squareRoot()
                         let ramp: Float = min(f * 5, 1)
-                        let taper: Float = (1 - 0.55 * f) * (0.3 + 0.7 * ramp * ramp * (3 - 2 * ramp))
-                        let grown: Float = 0.4 + 0.6 * grownO
-                        return wide * lw * lobes * taper * grown
+                        let r: Float = reach * (0.25 + 0.75 * ramp) * (1 - 0.3 * f) * (0.55 + 0.45 * face)
+                        twisted.append(p + radial * r)
+                        facing.append(0.3 + 0.7 * face)
+                    }
+                    let phase: Float = kf * 1.9 + Float(layer) * 2.3
+                    let last = Float(n - 1)
+                    w.strand(twisted[...], kind: 1, id: Float(k * 5 + 1 + layer), color: armColor, alpha: grownO, width: { f in
+                        let wobble: Float = sin(f * 5.3 + phase) * sin(f * 3.1 - phase * 0.7)
+                        let lobes: Float = 0.75 + 0.25 * wobble
+                        let ramp: Float = min(f * 5, 1)
+                        let taper: Float = (1 - 0.5 * f) * (0.3 + 0.7 * ramp * ramp * (3 - 2 * ramp))
+                        let turn: Float = facing[min(Int(f * last + 0.5), facing.count - 1)]
+                        return wide * lobes * taper * grown * turn
                     }, ruffle: { f, i in
                         let fi = Float(i)
-                        let amp: Float = R * 0.1 * (0.5 + frill) * (0.25 + f)
+                        let amp: Float = R * 0.09 * (0.5 + frill) * (0.3 + f)
                         // Crumpled frills: two frequencies, slow drift.
-                        let a1: Float = sin(fi * 0.37 + t * 0.9 + phase) + 0.45 * sin(fi * 0.91 - t * 0.6 + phase * 1.7)
-                        let b1: Float = sin(fi * 0.43 - t * 0.8 + phase * 0.7) + 0.45 * sin(fi * 0.83 + t * 0.5 + phase)
-                        // Each layer drifts to one side and back, so the curtain has depth and twists.
-                        let side: Float = R * 0.22 * ((Float(layer) - 1) + 0.6 * sin(f * 4.2 + phase + t * 0.2))
-                        return (amp * a1 + side, amp * b1 - side)
+                        let a1: Float = sin(fi * 0.55 + t * 0.9 + phase) + 0.5 * sin(fi * 1.37 - t * 0.6 + phase * 1.7)
+                        let b1: Float = sin(fi * 0.61 - t * 0.8 + phase * 0.7) + 0.5 * sin(fi * 1.21 + t * 0.5 + phase)
+                        return (amp * a1, amp * b1)
                     })
                 }
             }
