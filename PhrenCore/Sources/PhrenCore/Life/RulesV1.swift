@@ -322,6 +322,10 @@ public enum RulesV1: LifeRules {
     public static func apply(_ event: Event, to s: inout CreatureState, genome: Genome) {
         let t = genome.temperament
         switch event {
+        case .sensed:
+            // RulesV1 predates senses; it never sees them. (Added with the Sense event so the
+            // switch stays exhaustive. No existing log contains a sense, so no life changes.)
+            return
         case .sessionBegan:
             let away = s.bond.lastSeenTick.map { s.tick - $0 } ?? 0
             let wasHibernating = s.hibernating
