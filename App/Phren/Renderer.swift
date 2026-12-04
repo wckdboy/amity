@@ -297,6 +297,7 @@ final class Renderer {
                 e.setVertexBuffer(ribbonBuffers[frameIndex], offset: 0, index: 0)
                 e.setVertexBytes(&U, length: uSize, index: 1)
                 e.setFragmentBytes(&U, length: uSize, index: 0)
+                e.setFragmentBytes(&X, length: xSize, index: 1)  // a dream glows through the arms
                 e.drawIndexedPrimitives(type: .triangle, indexCount: ribbonIndexCount, indexType: .uint32,
                                         indexBuffer: ribbonIndexBuffers[frameIndex], indexBufferOffset: 0)
             }

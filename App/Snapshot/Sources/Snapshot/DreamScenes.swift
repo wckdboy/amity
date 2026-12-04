@@ -4,7 +4,7 @@ import PhrenCore
 import simd
 
 // Dream scenes: `DreamLight.swift` through the real renderer, on a sleeping creature.
-//   .dreams.png         each motif mid-dream: hatching (its palette swirling), a touch (a hand),
+//   .dreams.png         asleep with no dream, then each motif mid-dream: hatching (its palette swirling), a touch (a hand),
 //                       held or rocked (a swaying wave), a reunion (two lights meeting), a scare
 //                       (a dark flicker), a stroke, sleep (drifting embers), something made
 //   .dreams.shapes.png  one dream (a touch, then a reunion) in each shape: returning, falling,
@@ -46,12 +46,13 @@ func dreamSheets(_ o: Offscreen, life: Life) {
     }
 
     // Each motif, halfway through its moment.
-    var motifs: [CGImage] = []
+    // The first frame is the same creature asleep with no dream, for comparison.
+    var motifs: [CGImage] = [shot(o, dreaming(cue([.hand]), until: 0), square: true)]
     for m in DreamMotif.allCases {
         let tone = m == .scare ? -0.7 : 0.6
         motifs.append(shot(o, dreaming(cue([m], tone: tone), until: 7), square: true))
     }
-    sheet(motifs, columns: 4, scale: 0.3, to: out(".dreams"))
+    sheet(motifs, columns: 3, scale: 0.3, to: out(".dreams"))
 
     // Each shape.
     var shapes: [CGImage] = []

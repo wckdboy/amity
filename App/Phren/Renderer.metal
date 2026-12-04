@@ -486,7 +486,12 @@ vertex RibbonOut ribbonVertex(uint vid [[vertex_id]], const device RibbonVertex 
     return o;
 }
 
-fragment float4 ribbonFragment(RibbonOut in [[stage_in]], constant Uniforms &U [[buffer(0)]]) {
+// A dream glowing down through the oral arms (defined with the dreams, below).
+struct ExpressionLight;
+float3 dreamCurtain(float3 c, float along, float across, float id, constant Uniforms &U, constant ExpressionLight &X);
+
+fragment float4 ribbonFragment(RibbonOut in [[stage_in]], constant Uniforms &U [[buffer(0)]],
+                               constant ExpressionLight &X [[buffer(1)]]) {
     float a = abs(in.across);
     float t = U.camPos.w;
     float dist = length(U.camPos.xyz - in.world);
@@ -509,6 +514,7 @@ fragment float4 ribbonFragment(RibbonOut in [[stage_in]], constant Uniforms &U [
         float3 c = in.color.rgb * (0.35 * centre + 0.9 * edge) * cloud * top;
         c += in.color.rgb * exp(-sq(in.along / 0.3)) * 0.6 * centre;
         float alpha = (0.08 * centre + 0.2 * edge) * in.alpha * top;
+        c = dreamCurtain(c, in.along, a, in.id, U, X);
         c = fogged(c, dist, U) * in.alpha;
         return float4(c, alpha);
     }
@@ -667,11 +673,11 @@ float4 dreamMotif(uint m, float2 q, float f, float clock, float seed, float3 ton
         float2 cell = float2(a / TAU * 18.0, r * 6.0);
         float h = hash21(floor(cell) + seed);
         float2 d = fract(cell) - (float2(hash11(h * 91.0), hash11(h * 37.0)) * 0.6 + 0.2);
-        float pt = exp(-dot(d, d) / 0.05);
-        float k = fract(a / TAU + clock * 0.02 + r * 0.5) * 3.0;
-        float3 pal = k < 1.0 ? mix(U.hue0.rgb, U.hue1.rgb, k)
-                   : (k < 2.0 ? mix(U.hue1.rgb, U.hue2.rgb, k - 1.0) : mix(U.hue2.rgb, U.hue0.rgb, k - 2.0));
-        pal = mix(pal / max(max(pal.r, max(pal.g, pal.b)), 0.05), milk, 0.25);
+        float pt = exp(-dot(d, d) / 0.09);
+        // Two of its hues, blended slowly and softened toward milk: never a rainbow.
+        float k = 0.5 + 0.5 * sin(a + clock * 0.12 + r * 2.0);
+        float3 pal = mix(U.hue0.rgb, U.hue2.rgb, k);
+        pal = mix(pal / max(max(pal.r, max(pal.g, pal.b)), 0.05), milk, 0.45);
         c = pal * band * (0.25 + 1.2 * pt) * smoothstep(1.1, 0.2, r) * bloom;
     } else if (m == 1u) {
         // A touch: a warm hand blooming open, a palm and five fingers of light.
@@ -683,10 +689,10 @@ float4 dreamMotif(uint m, float2 q, float f, float clock, float seed, float3 ton
         for (int k = 0; k < 5; k++) {
             float2 d = dreamRot(float2(0.0, 1.0), ang[k]);
             for (int j = 1; j <= 3; j++) {
-                g += dreamGlow(q, palm + d * sz * (0.9 + 1.6 * len[k] * float(j) / 3.0), 0.035) * 0.8;
+                g += dreamGlow(q, palm + d * sz * (0.9 + 1.6 * len[k] * float(j) / 3.0), 0.05) * 0.6;
             }
         }
-        c = mix(float3(1.0, 0.66, 0.5), toneC, 0.25) * g * bloom * (0.85 + 0.15 * sin(clock * 1.3));
+        c = mix(float3(1.0, 0.5, 0.72), toneC, 0.25) * g * bloom * (0.85 + 0.15 * sin(clock * 1.3));
     } else if (m == 2u) {
         // Being held or rocked: a slow wave of light swaying from side to side.
         float sway = 0.45 * sin(clock * 0.55);
@@ -722,7 +728,7 @@ float4 dreamMotif(uint m, float2 q, float f, float clock, float seed, float3 ton
         // Being stroked: a soft band of light passing slowly across it.
         float centre = -1.2 + 2.4 * fract(clock * 0.07 + seed * 0.1);
         float band = exp(-sq((q.x + 0.3 * q.y - centre) / 0.18));
-        c = mix(float3(1.0, 0.72, 0.82), toneC, 0.35) * band * smoothstep(1.2, 0.3, abs(q.y)) * bloom;
+        c = mix(float3(0.95, 0.55, 0.9), toneC, 0.35) * band * smoothstep(1.2, 0.3, abs(q.y)) * bloom;
     } else if (m == 6u) {
         // Sleep: embers rising slowly through it.
         float g = 0.0;
@@ -731,7 +737,7 @@ float4 dreamMotif(uint m, float2 q, float f, float clock, float seed, float3 ton
             float y = fract(hash11(float(k) * 3.3 + seed) + clock * 0.03);
             g += dreamGlow(q, float2((hk - 0.5) * 1.4, y * 2.0 - 1.0), 0.06) * sin(3.14159 * y);
         }
-        c = mix(float3(1.0, 0.55, 0.4), toneC, 0.4) * g * bloom * 0.8;
+        c = mix(float3(1.0, 0.45, 0.6), toneC, 0.4) * g * bloom;
     } else {
         // Something it made or noticed: a small cluster of lights, twinkling slowly.
         float g = 0.0;
@@ -740,7 +746,7 @@ float4 dreamMotif(uint m, float2 q, float f, float clock, float seed, float3 ton
             float2 at = (float2(hash11(hk * 19.0), hash11(hk * 43.0)) - 0.5) * 1.0;
             g += dreamGlow(q, at, 0.05) * (0.5 + 0.5 * sin(clock * (0.8 + hk) + hk * 20.0));
         }
-        c = mix(toneC, milk, 0.3) * g * bloom;
+        c = mix(toneC, float3(0.7, 0.6, 1.0), 0.4) * g * bloom * 1.2;
     }
     return float4(c, dim);
 }
@@ -765,7 +771,7 @@ float3 dreamLight(float3 L, float2 q, float s, float mass, constant Uniforms &U,
     if (shape == 3u) { q = dreamRot(q, -clock * 0.3); }
     if (shape == 4u) { q = dreamRot(q, -clock * 0.04) + 0.06 * float2(sin(clock * 0.1), cos(clock * 0.13)); }
     float4 d = dreamMotif(m, q, f, clock, seed, toneC, U) * (1.0 - smoothstep(0.82, 1.0, f));
-    float3 E = d.rgb * gain * mass * 0.75;
+    float3 E = d.rgb * gain * mass * 5.0;
     // Warmth: a glow breathing from within. Rain: soft drops of light sinking through it.
     if (shape == 2u) { E += float3(1.0, 0.7, 0.6) * (1.0 - 0.6 * s) * mass * (0.12 + 0.06 * sin(clock * 0.5)); }
     if (shape == 5u) {
@@ -774,7 +780,27 @@ float3 dreamLight(float3 L, float2 q, float s, float mass, constant Uniforms &U,
         float across = exp(-sq((fract(q.x * 5.0) - 0.5) / 0.18));
         E += toneC * exp(-sq((q.y - drop) / 0.08)) * across * mass * 0.45;
     }
-    return (E - L * d.w) * level;
+    // While it dreams, its own light sinks a little, so the dream reads through the tissue.
+    return (E - L * (0.22 + d.w)) * level;
+}
+
+// The dream in the oral-arm curtain: soft light of the moment on stage, sinking slowly down the
+// arms; a scare dims them.
+float3 dreamCurtain(float3 c, float along, float across, float id, constant Uniforms &U, constant ExpressionLight &X) {
+    float level = X.h.x;
+    if (level < 0.001) { return c; }
+    float clock = X.h.y;
+    uint packed = uint(X.h.w);
+    uint n = ((packed >> 9) & 3u) + 1u;
+    uint m = (packed >> (3u * (uint(floor(X.g.z)) % n))) & 7u;
+    float3 toneC = mix(float3(0.55, 0.6, 1.0), float3(1.0, 0.62, 0.68), 0.5 + 0.5 * X.h.z);
+    float3 mc = m == 0u ? mix(U.hue0.rgb, U.hue2.rgb, 0.5 + 0.5 * sin(clock * 0.3 + id))
+              : m == 1u ? float3(1.0, 0.5, 0.72) : m == 2u ? float3(0.8, 0.68, 1.0)
+              : m == 5u ? float3(0.95, 0.55, 0.9) : m == 6u ? float3(1.0, 0.45, 0.6) : toneC;
+    float band = exp(-sq((fract(along * 1.3 - clock * 0.05 + id * 0.13) - 0.5) / 0.16));
+    float body = exp(-across * across * 2.0) * (1.0 - 0.6 * along);
+    float scare = m == 4u ? 0.35 : 0.0;
+    return c * (1.0 - (0.2 + scare) * level) + mix(mc, toneC, 0.3) * (0.15 + 0.6 * band) * body * level * 0.6;
 }
 
 float3 expressionLight(float3 L, BellOut in, float canal, float ring, constant Uniforms &U, constant ExpressionLight &X) {
@@ -790,7 +816,11 @@ float3 expressionLight(float3 L, BellOut in, float canal, float ring, constant U
         float3 cam = transpose(rot) * (U.camPos.xyz - U.bellModel[3].xyz);
         float du = (fract((th - atan2(cam.z, cam.x)) / TAU + 0.5) - 0.5) * TAU;
         float2 q = float2(du / 1.4, (0.55 - s) * 1.3);
-        E += dreamLight(L, q, s, (0.75 + 0.25 * (1.0 - s)) * smoothstep(1.5, 0.9, abs(q.x)), U, X);
+        // Only on the near wall: the far wall's light would come back through the glass's dispersion
+        // as colour fringes.
+        float facing = dot(normalize(in.normal), normalize(U.camPos.xyz - in.world));
+        float mass = (0.75 + 0.25 * (1.0 - s)) * smoothstep(1.5, 0.9, abs(q.x)) * smoothstep(-0.05, 0.25, facing);
+        E += dreamLight(L, q, s, mass, U, X);
     }
     // Greeting: three rings running from the apex to the margin.
     if (X.a.x > 0.001) {
