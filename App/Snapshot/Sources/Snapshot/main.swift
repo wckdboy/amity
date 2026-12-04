@@ -176,6 +176,8 @@ MainActor.assumeIsolated {
 
     let hatched = Life.hatch(from: phone, rules: RulesV1.self)
     let awakeLife = awake(from: phone)
+    // `render.sh dreams` renders only the dream sheets (DreamScenes.swift).
+    if name == "dreams" { dreamSheets(o, life: awakeLife); return }
     var asleep = Life.hatch(from: phone, rules: RulesV1.self)
     try! asleep.record(.sessionEnded, at: 60)
     asleep.advance(to: 2 * 86_400)
@@ -481,4 +483,7 @@ MainActor.assumeIsolated {
 
     // Body language and the light language (ExpressionScenes.swift).
     expressionSheets(o, life: awakeLife)
+
+    // Dreams, played as light (DreamScenes.swift).
+    dreamSheets(o, life: awakeLife)
 }
