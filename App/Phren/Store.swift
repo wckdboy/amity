@@ -125,6 +125,22 @@ final class Store {
         enqueue(.praise)
     }
 
+    /// Something the phone sensed, already reduced to a derived signal. Only recorded while the
+    /// person is here: senses run only while the app is open.
+    func sense(_ sense: Sense) {
+        // Only what it can perceive now: a cell feels little, and creatures under RulesV1 sense
+        // nothing. Refused senses would only be dropped by the core anyway.
+        guard present, sense.isValid, let life, life.perceives(sense.channel, at: now()) else { return }
+        enqueue(.sensed(sense))
+    }
+
+    /// Moves the creature to a newer rule version. The owner's choice (spec, contract rule 9);
+    /// the migration is logged, so its history shows when its nature changed.
+    func migrate(toRules version: Int) {
+        guard let life, version > life.effectiveRuleVersion else { return }
+        enqueue(.migrated(toRules: version))
+    }
+
     private func enqueue(_ event: Event) {
         guard life != nil else { return }
         pending.append((event, now()))

@@ -18,7 +18,13 @@ targets:
   Phren:
     type: application
     platform: iOS
-    sources: [Phren]
+    sources:
+      - path: Phren
+        excludes: ["*.entitlements"]
+    entitlements:
+      path: Phren/Phren.entitlements
+      properties:
+        com.apple.developer.weatherkit: true
     dependencies:
       - package: PhrenCore
     info:
@@ -29,7 +35,11 @@ targets:
           UIColorName: ""
         UIStatusBarHidden: true
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
-        NSCameraUsageDescription: Phren hatches from one moment you show it. It keeps only the colors, never the picture.
+        NSCameraUsageDescription: Phren hatches from one moment you show it, and afterwards glances out to see the light and whether you are there. It keeps only what it noticed, never the picture.
+        NSMicrophoneUsageDescription: Phren listens for what kind of sound is around it, like rain, music or voices. It keeps the kind and how loud, never the sound.
+        NSMotionUsageDescription: Phren feels how it is carried, and how much you moved while it was closed. It keeps the kind of movement, nothing more.
+        NSLocationWhenInUseUsageDescription: Phren notices whether a place is new or familiar, and asks Apple for the weather where you are. It keeps a scrambled mark of the place, never where it is.
+        NSLocationDefaultAccuracyReduced: true
         ITSAppUsesNonExemptEncryption: false
     settings:
       base:

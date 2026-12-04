@@ -3,17 +3,34 @@ import SwiftUI
 @main
 struct PhrenApp: App {
     @State private var store = Store()
+    @State private var senses = SensorHub()
     @Environment(\.scenePhase) private var phase
 
     var body: some Scene {
         WindowGroup {
             RootView()
                 .environment(store)
+                .environment(senses)
                 .preferredColorScheme(.dark)
                 .persistentSystemOverlays(.hidden)
         }
         .onChange(of: phase, initial: true) { _, newPhase in
             store.phaseChanged(newPhase)
+            senseIfLiving(newPhase)
+        }
+        .onChange(of: store.life != nil) { _, _ in
+            senseIfLiving(phase)
+        }
+    }
+
+    /// Senses run only while a creature is on screen and the app is in front. The session has
+    /// already begun in the store by now, so what is sensed lands after it. On background,
+    /// every sensor stops; there are no background modes.
+    private func senseIfLiving(_ phase: ScenePhase) {
+        if phase == .background || store.life == nil {
+            senses.stop()
+        } else if phase == .active {
+            senses.start(store: store)
         }
     }
 }
