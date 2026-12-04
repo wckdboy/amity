@@ -53,6 +53,10 @@ struct Uniforms {
     float4 vortex;          // world xyz of the last touch
     float4 surface;         // y, grid origin x, origin z, size
     float4 daylight;        // light, dark
+    float4 bellGlow;        // the bell's milky lantern glow
+    float4 rimColor;        // its hot rim
+    float4 armGlow;         // the oral-arm curtain
+    float4 threadColor;     // the tentacles
 };
 
 // The room (Room.metal, RoomInput in Renderer.swift). Must match `RoomUniforms` in Renderer.swift.
@@ -254,18 +258,18 @@ fragment BackgroundOut backgroundFragment(FullscreenOut in [[stage_in]], constan
     // ripples curve, and glints where a wave tilts toward the light. Only in daylight.
     if (rd.y > 0.02) {
         float ts = (U.surface.x - ro.y) / rd.y;
-        if (ts > 0.0 && ts < 60.0) {
+        if (ts > 0.0) {
             float3 ps = ro + rd * ts;
             float3 shape = surfaceShape(waves, ps.xz, U);
             float3 n = normalize(float3(-shape.x * 0.35, 1.0, -shape.y * 0.35));
             float day = U.daylight.x;
             float shimmer = 0.5 + 0.5 * sin(ps.x * 2.1 + U.camPos.w * 0.4) * sin(ps.z * 1.7 - U.camPos.w * 0.3);
-            float3 under = U.waterTop.rgb * (1.2 + 0.6 * shimmer) * day;
+            float3 under = U.waterTop.rgb * (2.2 + 1.2 * shimmer) * day;
             under += U.waterTop.rgb * saturate(-shape.z * 0.25) * 4.0 * day;
             float glint = pow(saturate(dot(n, normalize(U.lightDir.xyz - rd))), 600.0);
             under += float3(0.9, 0.95, 1.0) * glint * 0.8 * day;
             under += livingLight(ps, float3(0.0, -1.0, 0.0), U) * 0.01;
-            float f = exp(-ts * U.fog.w * 0.7) * smoothstep(0.02, 0.12, rd.y);
+            float f = exp(-ts * U.fog.w * 0.2) * smoothstep(0.02, 0.35, rd.y);
             col = mix(col, under, f);
             hitT = min(hitT, ts);
         }
@@ -487,23 +491,24 @@ fragment float4 ribbonFragment(RibbonOut in [[stage_in]], constant Uniforms &U [
     float t = U.camPos.w;
     float dist = length(U.camPos.xyz - in.world);
     if (in.kind < 0.5) {
-        // A tentacle: a thin glass thread, a bright core, its iridescence following the bell's.
+        // A tentacle: a thin thread glowing in the rim's hot colour, additive.
         float core = exp(-a * a * 3.0);
-        float rim = smoothstep(0.4, 0.9, a) * (1.0 - a);
-        float3 film = thinFilm(260.0 + 160.0 * sin(in.along * 9.0 - t * 0.8 + in.id), 1.0 - a);
-        float3 c = mix(float3(0.8, 0.9, 1.0), in.color.rgb, 0.35) * core * 0.55 + film * rim * 0.35 * (0.4 + U.look.y);
-        float alpha = (core * 0.55 + rim * 0.3) * in.alpha * (1.0 - 0.75 * in.along);
-        c = fogged(c, dist, U) * alpha;
-        return float4(c, alpha * 0.5);
+        float3 c = in.color.rgb * core * (1.6 - 1.0 * in.along);
+        c = fogged(c, dist, U) * in.alpha * (1.0 - 0.55 * in.along);
+        return float4(c, 0.0);
     }
     if (in.kind < 1.5) {
-        // An oral arm: a frilled ribbon, its edges bright and curling, tinted by pigment.
-        float edge = smoothstep(0.55, 0.98, a);
-        float3 film = thinFilm(320.0 + 200.0 * sin(in.along * 6.0 + t * 0.4 + in.id * 1.3), 0.6);
-        float3 c = in.color.rgb * (0.06 + 0.12 * U.look.x + edge * 0.45) + film * edge * 0.15 * (0.4 + U.look.y);
-        float alpha = (0.1 + 0.12 * U.look.x + edge * 0.45) * in.alpha * (1.0 - 0.6 * in.along);
-        c = fogged(c, dist, U) * alpha;
-        return float4(c, alpha * 0.55);
+        // An oral arm: folds of translucent tissue glowing from within, brightest along the
+        // middle and at the ruffled edges, lit from above, fading toward the tips.
+        float edge = smoothstep(0.6, 0.97, a);
+        float centre = exp(-a * a * 2.2);
+        float fold = 0.65 + 0.35 * sin(in.along * 60.0 + in.id * 2.1 + a * 3.0);
+        float top = 1.0 - 0.55 * in.along;
+        float3 c = in.color.rgb * (0.45 * centre * fold + 0.6 * edge) * top;
+        c += in.color.rgb * exp(-sq(in.along / 0.3)) * 0.4;
+        float alpha = (0.2 * centre + 0.3 * edge) * in.alpha * top;
+        c = fogged(c, dist, U) * in.alpha;
+        return float4(c, alpha);
     }
     // Flora: translucent fronds lit from within, brightest toward the tips.
     float core = exp(-a * a * 2.5);
@@ -736,38 +741,47 @@ float3 bellEmission(BellOut in, float nv, constant Uniforms &U, constant Express
     float N = U.bellD.y;
     float sc = in.theta / TAU * N;
     float dc = (fract(sc + 0.5) - 0.5) * TAU / N * rho;
-    float thin = R * 0.0065;
-    float width = max(thin, fwidth(dc) * 1.2);
-    // Widened to a pixel, a canal dims by how much of it it really covers: no dashes, no flicker.
-    float canal = exp(-sq(dc / width)) * (thin / width);
+    // Soft, wide bands of light rather than lines: the radial structure seen through milky jelly.
+    float width = max(R * 0.05, fwidth(dc) * 1.2);
+    float canal = exp(-sq(dc / width)) * 0.35;
     float sc2 = sc * 2.0 + 0.5;
     float dc2 = (fract(sc2 + 0.5) - 0.5) * TAU / (N * 2.0) * rho;
-    canal += U.bellD.z * exp(-sq(dc2 / width)) * (thin / width) * smoothstep(0.55, 0.75, in.s) * 0.8;
+    canal += U.bellD.z * exp(-sq(dc2 / width)) * 0.2 * smoothstep(0.55, 0.75, in.s);
     canal *= smoothstep(0.1, 0.22, in.s);
     float wave = 0.55 + 0.45 * sin(TAU * (in.s * 1.4 - iri * 2.5));
     float d = 300.0 + 220.0 * sin(TAU * (in.s * 1.2 - iri)) + 60.0 * valence;
     float3 film = thinFilm(d, nv);
     float vivid = U.look.y;
-    float3 canalC = mix(U.hue1.rgb, film * 1.2, 0.2 + 0.55 * vivid);
+    // At most a faint sheen of colour in them.
+    float3 canalC = mix(U.bellGlow.rgb, film, 0.06 + 0.1 * vivid);
     float desync = (unease * 0.6 + scatter) * (hash11(floor(sc + 0.5) + 3.1) - 0.5);
     float flick = 1.0 - step(hash11(floor(sc + 0.5) * 7.3 + floor(t * 9.0)), unease * 0.4);
-    L += canalC * canal * U.bellD.w * (0.4 + 0.6 * (wave + desync)) * flick * light * (1.0 + 0.8 * vivid);
+    L += canalC * canal * U.bellD.w * (0.5 + 0.5 * (wave + desync)) * flick * light * 0.5;
 
     // The margin: a ring of its own light, beads at the notches (rhopalia).
-    float ringRow = smoothstep(0.975, 1.0, in.s) * (1.0 - in.side) + in.side * (1.0 - in.side) * 1.2;
+    // The rim: the outer surface's last stretch, the rim band itself, and the inner margin.
+    float ringRow = smoothstep(0.9, 1.0, in.s) * (1.0 - in.side) + in.side * (1.0 - in.side) * 3.0
+                  + smoothstep(0.92, 1.0, in.s) * in.side * 0.6;
     float ring = saturate(ringRow);
     float an = fract(in.theta * U.bellC.w / TAU + 0.5) - 0.5;
     float bead = exp(-sq(an / 0.05)) * ring;
     float3 lum = float3(0.25, 1.0, 0.78);
-    float3 marginC = mix(mix(U.hue2.rgb, lum, 0.45), film, 0.1 + 0.5 * vivid);
+    float3 marginC = mix(U.rimColor.rgb, film, 0.04 * vivid);
     float own = 0.5 + 0.6 * glow + night * 0.4 + sleeping * 0.3;
-    L += marginC * (ring * 0.9 * (1.0 - 0.7 * arms) + bead * (2.0 + 2.0 * arms)) * U.bellE.x * own * (0.6 + 0.6 * max(U.bellC.x, 0.0)) * 1.4;
+    // Each lappet glows along its rounded edge, brightest where it hangs lowest.
+    float lobeEdge = 0.6 + 0.4 * (1.0 - exp(-sq(an / 0.12)));
+    // A row of lappets above the rim: rounded lobes, each outlined in the rim's light.
+    float lp = fract(in.theta * 16.0 / TAU) - 0.5;
+    float arc = 0.9 + 0.07 * (1.0 - 4.0 * lp * lp);
+    float lappet = exp(-sq((in.s - arc) / 0.012)) + 0.25 * smoothstep(arc - 0.02, arc, in.s) * smoothstep(1.0, 0.97, in.s);
+    L += marginC * lappet * (1.0 - in.side) * (1.0 - U.bellC.y) * U.bellE.x * 1.0;
+    L += marginC * (ring * lobeEdge * 1.5 + bead * (0.6 + 2.0 * arms)) * max(U.bellE.x, 0.35 * (1.0 - U.mood4.z)) * own * (0.8 + 0.5 * max(U.bellC.x, 0.0)) * 1.6;
     // The ephyra: light runs out along each of its eight arms to the glowing rhopalia at the tips.
     if (arms > 0.01) {
         float a8 = fract(in.theta * 8.0 / TAU + 0.5) - 0.5;
         float armLine = exp(-sq(a8 / 0.03));
         float run = pow(saturate(0.5 + 0.5 * sin(TAU * (in.s * 1.6 - t * 0.45))), 4.0);
-        float3 armC = mix(mix(U.hue2.rgb, lum, 0.5), film, 0.3);
+        float3 armC = U.rimColor.rgb;
         L += armC * armLine * (0.2 + 1.3 * run) * arms * smoothstep(0.1, 0.3, in.s);
         L += armC * exp(-sq((in.s - 0.97) / 0.05)) * exp(-sq(a8 / 0.08)) * arms * (1.5 + 0.8 * max(U.bellC.x, 0.0));
     }
@@ -790,7 +804,7 @@ float3 bellEmission(BellOut in, float nv, constant Uniforms &U, constant Express
     float flood = flinch * flinch * 2.4 + sleeping * 0.5 * sleepBand + night * 0.15;
     L += lum * (canal * 0.9 + ring * 0.8 + 0.07) * flood;
     // The young ephyra glows softly on its own.
-    L += mix(U.hue0.rgb, float3(0.6, 0.9, 1.0), 0.5) * 0.02 * arms * (0.6 + 0.4 * glow);
+    L += U.bellGlow.rgb * 0.06 * arms * (0.6 + 0.4 * glow);
     return expressionLight(L, in, canal, ring, U, X);
 }
 
@@ -801,6 +815,8 @@ fragment float4 bellBackFragment(BellOut in [[stage_in]], constant Uniforms &U [
     float3 V = normalize(U.camPos.xyz - in.world);
     float nv = saturate(abs(dot(normalize(in.normal), V)));
     float3 e = bellEmission(in, nv, U, X) * 0.45;
+    // The far wall of the lantern glows too, so the bell reads as a volume of light.
+    e += U.bellGlow.rgb * (0.06 + 0.3 * exp(-sq(in.s / 0.45))) * (1.0 - 0.6 * U.bellC.y);
     float alpha = (0.05 + 0.08 * in.wall) * (1.0 - U.mood4.z);
     return float4(e * (1.0 - U.mood4.z), alpha);
 }
@@ -824,7 +840,7 @@ fragment float4 bellFrontFragment(BellOut in [[stage_in]], constant Uniforms &U 
     float thick = in.wall + (1.0 - nv) * 0.6;
     float2 off = vn.xy * float2(1.0, -1.0) * (0.018 + 0.05 * thick) * R;
     // Dispersion grows toward the edges, where the glass is seen at a slant.
-    float spread = 0.06 + 0.16 * (1.0 - nv);
+    float spread = 0.03 + 0.06 * (1.0 - nv);
     float3 refr = float3(scene.sample(lin, uv - off * (1.0 - spread)).r,
                          scene.sample(lin, uv - off).g,
                          scene.sample(lin, uv - off * (1.0 + spread)).b);
@@ -841,6 +857,16 @@ fragment float4 bellFrontFragment(BellOut in [[stage_in]], constant Uniforms &U 
     float forward = pow(saturate(dot(-V, -U.lightDir.xyz) * 0.5 + 0.5), 4.0);
     c += inner * thick * forward * 0.06 * U.daylight.x * U.lightDir.w;
     c += U.creatureColor.rgb * U.creatureLight.w * thick * 0.05 * (0.5 + 0.5 * U.daylight.y);
+    // A lantern: the jelly glows from inside, milky and soft, brightest in a core under the apex,
+    // fading to gentle transparency at the edges.
+    float coreGlow = exp(-sq(in.s / 0.42));
+    float body = 0.06 + 0.3 * saturate(thick) + 0.9 * coreGlow;
+    float edgeFade = smoothstep(0.05, 0.6, nv);
+    float3 lantern = U.bellGlow.rgb * body * (0.45 + 0.55 * edgeFade) * (0.7 + 0.3 * U.mood3.w);
+    float lanternGain = (0.22 + 0.15 * U.daylight.y) * (1.0 - 0.6 * U.bellC.y);
+    // Toward the margin the glow takes on the rim's colour: the lavender-to-pink gradient.
+    float3 grad = mix(float3(1.0), U.rimColor.rgb * 0.7 + U.bellGlow.rgb * 0.3, smoothstep(0.3, 0.95, in.s) * 0.8);
+    c = c * (1.0 - 0.2 * edgeFade) + lantern * grad * lanternGain;
     // Mesoglea scatters a little light; elders gather a warm patina.
     c += mix(float3(0.7, 0.82, 0.95), U.hue0.rgb, 0.25) * thick * (0.015 + 0.03 * milk) * (0.6 + 0.4 * U.mood3.w);
     float speck = 0.5 + 0.25 * sin(in.object.x * 9.0 + sin(in.object.z * 7.0)) + 0.25 * sin(in.object.z * 11.0 + in.object.y * 5.0);
@@ -887,7 +913,7 @@ fragment float4 bellFrontFragment(BellOut in [[stage_in]], constant Uniforms &U 
     // Wet: a broad soft sheen under the sharp highlight, and its own light caught on the surface.
     c += float3(0.8, 0.9, 1.0) * pow(saturate(dot(N, Hh)), 48.0) * 0.05 * U.daylight.x;
     // Rim of thin film at grazing angles: the glass catching colour.
-    c += thinFilm(420.0 + 120.0 * in.s, nv) * pow(1.0 - nv, 3.0) * 0.18 * U.look.y;
+    c += thinFilm(420.0 + 120.0 * in.s, nv) * pow(1.0 - nv, 3.0) * 0.04 * U.look.y;
     float alpha = 1.0 - U.mood4.z;
     return float4(c * alpha, alpha);
 }

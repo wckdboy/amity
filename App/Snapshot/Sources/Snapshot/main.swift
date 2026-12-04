@@ -275,8 +275,8 @@ MainActor.assumeIsolated {
 
     // Six adult genomes.
     let moments: [Moment] = [
-        phone,
-        moment([0.78, 0.45, 0.33], unix: 1_796_440_000),
+        moment([0.955, 0.8, 0.88], sat: 0.85, unix: 1_796_901_000, bright: 0.6),
+        moment([0.62, 0.69, 0.56], sat: 0.7, unix: 1_796_902_000, bright: 0.55),
         moment([0.55, 0.6, 0.5], sat: 0.8, unix: 1_796_500_123, bright: 0.8),
         moment([0.95, 0.02, 0.12], sat: 0.7, unix: 1_796_611_777, bright: 0.3),
         moment([0.33, 0.25], sat: 0.4, unix: 1_796_722_000, bright: 0.6),
@@ -463,6 +463,8 @@ MainActor.assumeIsolated {
         tilts.append(shot(o, tl, square: true))
     }
     sheet(tilts, scale: 0.3, to: out(".tilt"))
+
+    renderReferenceScenes(o, out: out)
 
     // Into the room: the creature over a synthetic room with depth (ARKit can't run here).
     renderRoomScenes(o, life: awakeLife, out: out)

@@ -1031,7 +1031,8 @@ final class BodyModel {
                  sink: 0.35 * (1 + 0.3 * q.trail), wave: 0.05 * Float(1 + p.arousal) * (1 - 0.5 * q.trail),
                  phase: Float(k) * 1.7, collide: true, curl: coil, twist: q.spiral, center: center, out: out)
         }
-        let oralSeg = b.R * Float(form?.oralLength ?? 1.2) / Float(Self.oralSegments) * max(Float(look.oralGate), 0.02)
+        // A long curtain: about 1.5 to 2.5 bell heights.
+        let oralSeg = b.R * Float(form?.oralLength ?? 1.2) * 1.7 / Float(Self.oralSegments) * max(Float(look.oralGate), 0.02)
         if oralArms.count != 4 {
             oralArms = (0..<4).map { _ in Chain(anchor: position, count: Self.oralSegments, spacing: oralSeg) }
         }

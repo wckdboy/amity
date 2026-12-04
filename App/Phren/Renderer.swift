@@ -576,9 +576,12 @@ final class Renderer {
         U.lightDir = simd_normalize(SIMD3<Float>(0.25, 1, 0.15)).w(0.25 + 1.0 * wLight)
         let dim = Double(0.5 + 0.6 * wLight)
         let h1 = g.hues[1]
-        // Deep water, nearly black: the genome's second hue, high up where the light comes from.
-        var top = Color3.linear(h1, 0.6, 0.2 * dim), bottom = Color3.linear(h1, 0.55, 0.03 * dim)
-        let green = SIMD3<Float>(0.012, 0.03, 0.01) * nutrients * (1 - winter)
+        _ = h1
+        // Deep saturated blue water, bright up toward the surface, near-black blue at depth.
+        // At night, near black: only its glow and the flora's light the water.
+        let palette = Palette(hues: g.hues, saturation: g.saturation, dim: Double(0.08 + 0.92 * wLight * wLight))
+        var top = palette.waterTop, bottom = palette.waterBottom
+        let green = SIMD3<Float>(0.004, 0.012, 0.004) * nutrients * (1 - winter)
         // Summer water is warmer and greener; winter water colder and bluer.
         let warmCold = (season - 0.5) * (1 - winter)
         top += green + SIMD3<Float>(0.004, 0.003, -0.004) * warmCold * 2 + SIMD3<Float>(-0.002, 0.0, 0.006) * winter
@@ -586,6 +589,10 @@ final class Renderer {
         U.waterTop = simd_max(top, SIMD3<Float>(repeating: 0)).w(1)
         U.waterBottom = simd_max(bottom, SIMD3<Float>(repeating: 0)).w(1)
         U.fog = (bottom * 0.55 + top * 0.45).w(0.05 + 0.13 * (1 - clarity) * (1 - 0.5 * winter))
+        U.bellGlow = palette.bellGlow.w(1)
+        U.rimColor = palette.rim.w(1)
+        U.armGlow = palette.arm.w(1)
+        U.threadColor = palette.thread.w(1)
         U.worldA = SIMD4<Float>(clarity, nutrients, wLight, season)
         U.worldB = SIMD4<Float>(winter, ripple, 0, 0)
         U.look = SIMD4<Float>(Float(body.look.pigment), Float(body.look.vivid), Float(body.look.softness), Float(body.look.organs))
@@ -597,7 +604,7 @@ final class Renderer {
         U.bellA = SIMD4<Float>(b.R * shrink, b.H * shrink, b.cut * shrink, b.phiMax)
         U.bellB = SIMD4<Float>(b.innerR * shrink, b.innerH * shrink, b.innerPhiMax, Float(form.jiggle))
         U.bellC = SIMD4<Float>(b.contraction, Float(stage.arms), Float(stage.web), stage.arms > 0.5 ? 8 : Float(form.scallops))
-        U.bellD = SIMD4<Float>(Float(form.scallopDepth * stage.dome) * 0.5, Float(form.canals), form.branched ? 1 : 0, Float(stage.canals))
+        U.bellD = SIMD4<Float>(Float(0.03 + form.scallopDepth * 0.6) * Float(stage.dome), Float(form.canals), form.branched ? 1 : 0, Float(stage.canals))
         U.bellE = SIMD4<Float>(Float(stage.margin), Float(stage.gonads), Float(form.gonadShape), Float(form.gonadSize))
         let light = (0.45 + 0.55 * p.arousal + 0.2 * p.curiosity) * (sleeping ? 0.35 : 1) * (night ? 0.7 : 1)
         let ripple0 = Float(g.ripplePhases.first ?? 0)
@@ -612,7 +619,8 @@ final class Renderer {
         U.planula = SIMD4<Float>(b.R * 0.95, b.R * 0.62, body.spin, Float(min(max(body.maturity, 0), 1)))
         let focus = simd_length(cam.eye - body.position)
         U.dof = SIMD4<Float>(focus, 1.2 + b.R, 1, 0)
-        U.post = SIMD4<Float>(0.06, 0.85 + 0.3 * wLight, 0.02, 0.4)
+        // Generous soft bloom on the rim, core and arms; a strong vignette.
+        U.post = SIMD4<Float>(0.16, 0.85 + 0.3 * wLight, 0.018, 0.62)
         U.seabed = SIMD4<Float>(Water.seabedY, (0.25 + 0.9 * wLight) * (1 - 0.4 * winter), renderScale, min(ripple + body.loudness, 1.5))
 
         // Day and night blend from the world's light: in the dark the creature and its flora are
@@ -692,25 +700,38 @@ final class Renderer {
             return smooth[...]
         }
         if grownO > 0.03 {
-            // Oral arms take the body's pigment.
-            let armColor = (Color3.linear(g.hues[0], 0.35 + 0.5 * Double(pigment), 1) * (0.5 + 0.5 * pigment)
-                + SIMD3<Float>(1, 0.95, 0.9) * (0.5 - 0.4 * pigment)).w(1)
+            // The oral arms are the hero: a voluminous, ruffled curtain glowing from within. Each
+            // arm is three overlapping frilled ribbons, wide and lobed, so it reads as folds of
+            // tissue with depth rather than a line.
+            let palette = Palette(hues: g.hues, saturation: g.saturation, dim: 1)
+            let tinted = palette.arm * (0.75 + 0.25 * pigment)
+            let armColor = tinted.w(1)
+            let wide = R * (0.28 + 0.1 * frill)
             for (k, arm) in body.oralArms.enumerated() where arm.points.count > 1 {
-                let phase = Float(k) * 1.9
-                w.strand(smoothed(arm.points), kind: 1, id: Float(k), color: armColor, alpha: grownO, width: { f in
-                    // Wide near the mouth, tapering; the ribbon twists, narrowing where it turns edge-on.
-                    let twist = abs(cos(f * 5 + phase + t * 0.3)) * 0.7 + 0.3
-                    return R * 0.11 * (1 - 0.55 * f) * (0.4 + 0.6 * grownO) * twist * min(f * 8 + 0.2, 1)
-                }, ruffle: { f, i in
-                    let a = R * 0.035 * frill * sin(Float(i) * 0.45 + t * 1.1 + phase) * (0.3 + f)
-                    let b = R * 0.035 * frill * sin(Float(i) * 0.55 - t * 0.9 + phase * 0.7) * (0.3 + f)
-                    return (a, b)
-                })
+                for layer in 0..<3 {
+                    let phase: Float = Float(k) * 1.9 + Float(layer) * 2.3
+                    let lw: Float = 1.0 - 0.22 * Float(layer)
+                    let id: Float = Float(k * 3 + layer)
+                    w.strand(smoothed(arm.points), kind: 1, id: id, color: armColor, alpha: grownO, width: { f in
+                        let lobes: Float = 0.6 + 0.4 * sin(f * 11 + phase) * sin(f * 11 + phase)
+                        let taper: Float = (1 - 0.6 * f) * min(f * 7 + 0.25, 1)
+                        let grown: Float = 0.4 + 0.6 * grownO
+                        return wide * lw * lobes * taper * grown
+                    }, ruffle: { f, i in
+                        let fi = Float(i)
+                        let amp: Float = R * 0.07 * (0.4 + frill) * (0.3 + f)
+                        let a: Float = amp * sin(fi * 0.42 + t * 1.1 + phase)
+                        let b: Float = amp * sin(fi * 0.53 - t * 0.9 + phase * 0.7)
+                        return (a, b)
+                    })
+                }
             }
         }
         if grownT > 0.03 {
-            let width = max(R * 0.011, 0.006)
-            let c2 = Color3.linear(g.hues[2], 0.35, 1).w(1), c1 = Color3.linear(g.hues[1], 0.35, 1).w(1)
+            let width = max(R * 0.009, 0.006)
+            // Thin glowing threads in the rim's hot colour.
+            let threads = Palette(hues: g.hues, saturation: g.saturation, dim: 1).thread
+            let c2 = threads.w(1), c1 = (threads * 0.85 + SIMD3<Float>(1, 0.5, 0.7) * 0.15).w(1)
             for (k, c) in body.tentacles.enumerated() where c.points.count > 1 {
                 w.strand(smoothed(c.points), kind: 0, id: Float(k), color: k % 2 == 0 ? c2 : c1, alpha: min(grownT, 1),
                          width: { f in width * (1 - 0.55 * f) })
