@@ -13,8 +13,11 @@ struct RecordValidationTests {
         try life.record(.sessionEnded, at: 60)
         let mid = 5 * Scenario.day + 1799
         life.advance(to: mid)
+        // The bug needs exactly this: hibernating, asked for a tick off the hour, and stopped short
+        // of it on the last whole hour, so landing an event on `mid` would split that hour.
         #expect(life.state.hibernating)
-        #expect(life.state.tick % Rules.hibernationStep != 0 || life.state.tick < mid)
+        #expect(mid % Rules.hibernationStep != 0)
+        #expect(life.state.tick == mid - mid % Rules.hibernationStep)
         var untouched = life
 
         #expect(throws: (any Error).self) {
