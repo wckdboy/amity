@@ -4,8 +4,9 @@ import SwiftUI
 
 // Renders the app's own World, BodyModel and shaders offscreen into PNG sheets, so visual
 // changes can be checked without a device. Usage: Snapshot <out-dir> <metallib> [name]
-// Writes <name>.png (four states), .close.png, .strip.png (motion), .touch.png (touch light),
-// .genomes.png (six genomes), .growth.png (maturity) and .egg.png (the hatch screen's egg).
+// Writes <name>.png (four states), .close.png, .sleep.png, .strip.png (motion), .pulse.png (one
+// beat), .touch.png (touch light), .genomes.png (six adults), .growth.png (maturity 0 to 5) and
+// .egg.png (the hatch screen's egg).
 
 let size = CGSize(width: 393, height: 852)
 let args = CommandLine.arguments
@@ -48,7 +49,7 @@ final class Sim {
     let body: BodyModel
     var date = Date(timeIntervalSince1970: 0)
 
-    init(_ life: Life, seed: UInt64 = 7, maturity: Double = 1) {
+    init(_ life: Life, seed: UInt64 = 7, maturity: Double = 3.5) {
         self.life = life
         body = BodyModel(seed: seed)
         body.sceneSize = size
@@ -69,7 +70,7 @@ final class Sim {
 
     /// A point on the body, offset in body radii (screen axes), in scene coordinates.
     func onBody(_ dx: Double, _ dy: Double) -> CGPoint {
-        CGPoint(x: (center.x + dx * body.radius) / size.width, y: (center.y + dy * body.radius) / size.height)
+        CGPoint(x: (center.x + dx * body.bell.R) / size.width, y: (center.y + dy * body.bell.R) / size.height)
     }
 
     func image(scale: CGFloat = 1) -> CGImage {
@@ -78,8 +79,10 @@ final class Sim {
         return r.cgImage!
     }
 
-    func close(scale: CGFloat = 2, half: Int = 260) -> CGImage {
-        crop(image(scale: scale), around: center, scale: scale, half: half)
+    /// A close crop, centred a little below the bell so tentacles show.
+    func close(scale: CGFloat = 2, half: Int = 260, below: Double = 0.35) -> CGImage {
+        let c = CGPoint(x: center.x, y: center.y + body.bell.R * below)
+        return crop(image(scale: scale), around: c, scale: scale, half: half)
     }
 }
 
@@ -144,6 +147,18 @@ MainActor.assumeIsolated {
     frames.append(r.close())
     sheet(frames, to: out(".strip"))
 
+    // One beat: eight frames across a pulse, contraction then the slow relaxation.
+    let pb = Sim(awakeLife); pb.run(4)
+    while pb.body.pulsePhase > 0.05 { pb.run(1.0 / 60) }
+    let period = 1 / max(pb.body.pulseRate, 0.1)
+    var beat: [CGImage] = []
+    for _ in 0..<8 {
+        beat.append(pb.close(scale: 2, half: 230))
+        pb.run(period / 8)
+    }
+    sheet(beat, to: out(".pulse"))
+    print("pulse rate:", pb.body.pulseRate)
+
     // Touch: a poke and its burst draining back; a stroke; a hold and its release; a shake.
     var touch: [CGImage] = []
     let t = Sim(awakeLife); t.run(4)
@@ -188,19 +203,19 @@ MainActor.assumeIsolated {
     for (i, mo) in moments.enumerated() {
         let life = awake(from: mo)
         let f = Form(life.genome.body)
-        print("genome \(i): rows \(f.rows) plates \(Int(f.plates)) elong \(String(format: "%.2f", f.elongation)) flare \(String(format: "%.2f", f.flare)) cleft \(String(format: "%.2f", f.cleft)) tentacle \(String(format: "%.2f", f.tentacleLength))")
+        print("genome \(i): aspect \(String(format: "%.2f", f.bellAspect)) cut \(String(format: "%.2f", f.marginCut)) tentacles \(f.tentacles) canals \(f.canals)\(f.branched ? " branched" : "") scallops \(f.scallops) frill \(String(format: "%.2f", f.frill)) gonad \(String(format: "%.2f", f.gonadShape))")
         let g = Sim(life, seed: UInt64(11 + i)); g.run(4)
         gens.append(g.close(scale: 2, half: 260))
     }
     sheet(gens, columns: 3, to: out(".genomes"))
 
-    // Growth: the same body at lower maturity.
+    // Growth: planula, ephyra, young medusa, medusa, elder; the same genome, densely sampled.
     var growth: [CGImage] = []
-    for mt in [0.15, 0.45, 0.75, 1.0] {
+    for mt in [0.0, 0.5, 0.9, 1.1, 1.4, 1.7, 2.0, 2.3, 2.6, 3.0, 3.5, 4.0, 4.5, 5.0] {
         let g = Sim(awakeLife, maturity: mt); g.run(4)
-        growth.append(g.close())
+        growth.append(g.close(scale: 2, half: 230))
     }
-    sheet(growth, to: out(".growth"))
+    sheet(growth, columns: 7, to: out(".growth"))
 
     // The egg on the hatch screen, three moments.
     var eggs: [CGImage] = []
