@@ -9,7 +9,9 @@ import Testing
 @Suite("RulesV1 golden")
 struct RulesV1GoldenTests {
     static let genomeFingerprint = "9ba578c350804ce2"
-    static let lifeFingerprint = "354052c0f4bd27d6"
+    // Re-pinned once, before any creature hatched and before RulesV1 merged: events during
+    // hibernation now take effect at their logged tick (PR #1 review). Frozen from here on.
+    static let lifeFingerprint = "0fb300754371ac97"
 
     /// Genomes are stored, so derivation may change for future Phrens, but only together with a
     /// `GenomeDerivation.version` bump and a new golden value for the new version.

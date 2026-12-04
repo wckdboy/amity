@@ -67,6 +67,45 @@ struct DeterminismTests {
         #expect(fromBirth.state == life.state)
     }
 
+    @Test func eventsDuringHibernationTakeEffectAtTheirTick() throws {
+        var life = Life.hatch(from: Scenario.dusk)
+        try life.record(.sessionEnded, at: 60)
+        let together = life.state.bond.secondsTogether
+        let returnTick = 5 * Scenario.day + 1799  // mid-hour, while hibernating
+        life.advance(to: returnTick)
+        #expect(life.state.hibernating)
+        try life.record(.sessionBegan, at: returnTick)
+        #expect(life.state.tick == returnTick)
+        life.advance(to: returnTick + 10)
+        #expect(life.state.bond.secondsTogether == together + 10)
+        #expect(try life.verifyReplay())
+    }
+
+    @Test(arguments: [-1, 99])
+    func inconsistentSnapshotsAreIgnoredAndRebuiltFromTheLog(logCount: Int) throws {
+        let life = try Scenario.live(end: 3 * Scenario.day)
+        var bad = life.snapshot()
+        bad.logCount = logCount
+        let rebuilt = try Life(
+            genome: life.genome, moment: life.moment, derivationVersion: life.derivationVersion,
+            ruleVersion: life.ruleVersion, log: life.log, snapshot: bad)
+        var expected = try Life(
+            genome: life.genome, moment: life.moment, derivationVersion: life.derivationVersion,
+            ruleVersion: life.ruleVersion, log: life.log)
+        expected.advance(to: rebuilt.state.tick)
+        #expect(rebuilt.state == expected.state)
+    }
+
+    @Test func snapshotWithMissingHabitsIsIgnored() throws {
+        let life = try Scenario.live(end: 3 * Scenario.day)
+        var bad = life.snapshot()
+        bad.state.habits = []
+        let rebuilt = try Life(
+            genome: life.genome, moment: life.moment, derivationVersion: life.derivationVersion,
+            ruleVersion: life.ruleVersion, log: life.log, snapshot: bad)
+        #expect(rebuilt.state.habits.count == Activity.allCases.count)
+    }
+
     @Test func creatureFileRoundTripsExactly() throws {
         let life = try Scenario.live()
         let data = try CreatureFile(life).encoded()

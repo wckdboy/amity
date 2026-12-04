@@ -3,7 +3,6 @@ public enum LifeError: Error, Equatable, Sendable {
     /// A thought referenced memories that don't exist. It was not recorded.
     case thoughtReferencesMissingMemories([Int64])
     case logOutOfOrder(index: Int)
-    case snapshotBeyondLog
     case unsupportedFormatVersion(Int)
 }
 
@@ -61,11 +60,12 @@ public struct Life: Sendable {
         for i in log.indices.dropFirst() where log[i].tick < log[i - 1].tick {
             throw LifeError.logOutOfOrder(index: i)
         }
-        if let snapshot, snapshot.logCount > log.count { throw LifeError.snapshotBeyondLog }
-
-        var state = snapshot?.state ?? rules.initialState(genome: genome, moment: moment)
-        for e in log.dropFirst(snapshot?.logCount ?? 0) {
-            Self.advance(&state, to: e.tick, genome: genome, rules: rules)
+        // The log is the truth. A snapshot that doesn't fit it (edited, corrupt or stale) is
+        // ignored and the life is rebuilt from birth instead.
+        let usable = snapshot.flatMap { Self.isConsistent($0, with: log) ? $0 : nil }
+        var state = usable?.state ?? rules.initialState(genome: genome, moment: moment)
+        for e in log.dropFirst(usable?.logCount ?? 0) {
+            Self.advanceExactly(&state, to: e.tick, genome: genome, rules: rules)
             rules.apply(e.event, to: &state, genome: genome)
         }
         self.init(
@@ -89,7 +89,7 @@ public struct Life: Sendable {
     @discardableResult
     public mutating func record(_ event: Event, at tick: Int64) throws -> LoggedEvent {
         let at = max(tick, state.tick, log.last?.tick ?? 0)
-        advance(to: at)
+        Self.advanceExactly(&state, to: at, genome: genome, rules: rules)
         if case .imagined(let thought) = event {
             let missing = thought.memoryRefs.filter { state.memory(id: $0) == nil }
             if !missing.isEmpty { throw LifeError.thoughtReferencesMissingMemories(missing) }
@@ -98,6 +98,29 @@ public struct Life: Sendable {
         let logged = LoggedEvent(tick: at, event: event)
         log.append(logged)
         return logged
+    }
+
+    /// Like `advance`, but always lands exactly on `target`, finishing any partial hibernation hour
+    /// in one-second steps. Used only where an event is applied, in recording and replay alike, so
+    /// every event takes effect at the tick it was logged.
+    private static func advanceExactly(
+        _ s: inout CreatureState, to target: Int64, genome: Genome, rules: any LifeRules.Type
+    ) {
+        advance(&s, to: target, genome: genome, rules: rules)
+        while s.tick < target {
+            rules.step(&s, genome: genome, dt: 1)
+        }
+    }
+
+    private static func isConsistent(_ snapshot: Snapshot, with log: [LoggedEvent]) -> Bool {
+        let n = snapshot.logCount
+        let s = snapshot.state
+        guard n >= 0, n <= log.count, s.tick >= 0,
+            s.habits.count == Activity.allCases.count
+        else { return false }
+        if n > 0 && s.tick < log[n - 1].tick { return false }
+        if n < log.count && s.tick > log[n].tick { return false }
+        return true
     }
 
     private static func advance(
