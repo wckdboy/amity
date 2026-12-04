@@ -27,7 +27,13 @@ struct RootView: View {
             if store.life != nil {
                 CreatureScreen()
                     .transition(.opacity)
-            } else if store.loaded {
+            } else if let problem = store.recoveryProblem {
+                Text(problem)
+                    .font(.footnote)
+                    .foregroundStyle(.white.opacity(0.7))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 16)
+            } else if store.canHatch {
                 HatchView()
                     .transition(.opacity)
             }
