@@ -291,7 +291,9 @@ final class Renderer {
             if ribbonIndexCount > 0 {
                 // Flora, oral arms and tentacles: one indexed draw.
                 e.setRenderPipelineState(ribbons)
-                e.setDepthStencilState(lessWrite)
+                // Translucent folds overlap themselves: test depth, never write it, or the layers
+                // occlude each other triangle by triangle into hatching.
+                e.setDepthStencilState(lessRead)
                 e.setVertexBuffer(ribbonBuffers[frameIndex], offset: 0, index: 0)
                 e.setVertexBytes(&U, length: uSize, index: 1)
                 e.setFragmentBytes(&U, length: uSize, index: 0)
@@ -620,7 +622,7 @@ final class Renderer {
         let focus = simd_length(cam.eye - body.position)
         U.dof = SIMD4<Float>(focus, 1.2 + b.R, 1, 0)
         // Generous soft bloom on the rim, core and arms; a strong vignette.
-        U.post = SIMD4<Float>(0.16, 0.85 + 0.3 * wLight, 0.018, 0.62)
+        U.post = SIMD4<Float>(0.16, 1.05 + 0.35 * wLight, 0.018, 0.62)
         U.seabed = SIMD4<Float>(Water.seabedY, (0.25 + 0.9 * wLight) * (1 - 0.4 * winter), renderScale, min(ripple + body.loudness, 1.5))
 
         // Day and night blend from the world's light: in the dark the creature and its flora are
@@ -706,23 +708,28 @@ final class Renderer {
             let palette = Palette(hues: g.hues, saturation: g.saturation, dim: 1)
             let tinted = palette.arm * (0.75 + 0.25 * pigment)
             let armColor = tinted.w(1)
-            let wide = R * (0.28 + 0.1 * frill)
+            let wide = R * (0.17 + 0.07 * frill)
             for (k, arm) in body.oralArms.enumerated() where arm.points.count > 1 {
                 for layer in 0..<3 {
                     let phase: Float = Float(k) * 1.9 + Float(layer) * 2.3
                     let lw: Float = 1.0 - 0.22 * Float(layer)
                     let id: Float = Float(k * 3 + layer)
                     w.strand(smoothed(arm.points), kind: 1, id: id, color: armColor, alpha: grownO, width: { f in
-                        let lobes: Float = 0.6 + 0.4 * sin(f * 11 + phase) * sin(f * 11 + phase)
-                        let taper: Float = (1 - 0.6 * f) * min(f * 7 + 0.25, 1)
+                        let wobble: Float = sin(f * 5.3 + phase) * sin(f * 3.1 - phase * 0.7)
+                        let lobes: Float = 0.7 + 0.3 * wobble
+                        let ramp: Float = min(f * 5, 1)
+                        let taper: Float = (1 - 0.55 * f) * (0.3 + 0.7 * ramp * ramp * (3 - 2 * ramp))
                         let grown: Float = 0.4 + 0.6 * grownO
                         return wide * lw * lobes * taper * grown
                     }, ruffle: { f, i in
                         let fi = Float(i)
-                        let amp: Float = R * 0.07 * (0.4 + frill) * (0.3 + f)
-                        let a: Float = amp * sin(fi * 0.42 + t * 1.1 + phase)
-                        let b: Float = amp * sin(fi * 0.53 - t * 0.9 + phase * 0.7)
-                        return (a, b)
+                        let amp: Float = R * 0.1 * (0.5 + frill) * (0.25 + f)
+                        // Crumpled frills: two frequencies, slow drift.
+                        let a1: Float = sin(fi * 0.37 + t * 0.9 + phase) + 0.45 * sin(fi * 0.91 - t * 0.6 + phase * 1.7)
+                        let b1: Float = sin(fi * 0.43 - t * 0.8 + phase * 0.7) + 0.45 * sin(fi * 0.83 + t * 0.5 + phase)
+                        // Each layer drifts to one side and back, so the curtain has depth and twists.
+                        let side: Float = R * 0.22 * ((Float(layer) - 1) + 0.6 * sin(f * 4.2 + phase + t * 0.2))
+                        return (amp * a1 + side, amp * b1 - side)
                     })
                 }
             }

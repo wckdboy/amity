@@ -500,13 +500,15 @@ fragment float4 ribbonFragment(RibbonOut in [[stage_in]], constant Uniforms &U [
     if (in.kind < 1.5) {
         // An oral arm: folds of translucent tissue glowing from within, brightest along the
         // middle and at the ruffled edges, lit from above, fading toward the tips.
-        float edge = smoothstep(0.6, 0.97, a);
-        float centre = exp(-a * a * 2.2);
-        float fold = 0.65 + 0.35 * sin(in.along * 60.0 + in.id * 2.1 + a * 3.0);
-        float top = 1.0 - 0.55 * in.along;
-        float3 c = in.color.rgb * (0.45 * centre * fold + 0.6 * edge) * top;
-        c += in.color.rgb * exp(-sq(in.along / 0.3)) * 0.4;
-        float alpha = (0.2 * centre + 0.3 * edge) * in.alpha * top;
+        // Soft volume: a glowing core across the width, a gently brighter frilled edge, and slow
+        // cloud-like variation along it (low frequency, so it never bands).
+        float edge = smoothstep(0.45, 0.95, a) * (1.0 - smoothstep(0.95, 1.0, a));
+        float centre = exp(-a * a * 2.5);
+        float cloud = 0.75 + 0.25 * sin(in.along * 7.0 + in.id * 2.1) * sin(in.along * 4.3 - in.id * 1.3);
+        float top = 1.0 - 0.5 * in.along;
+        float3 c = in.color.rgb * (0.35 * centre + 0.9 * edge) * cloud * top;
+        c += in.color.rgb * exp(-sq(in.along / 0.3)) * 0.6 * centre;
+        float alpha = (0.08 * centre + 0.2 * edge) * in.alpha * top;
         c = fogged(c, dist, U) * in.alpha;
         return float4(c, alpha);
     }
@@ -859,7 +861,15 @@ fragment float4 bellFrontFragment(BellOut in [[stage_in]], constant Uniforms &U 
     c += U.creatureColor.rgb * U.creatureLight.w * thick * 0.05 * (0.5 + 0.5 * U.daylight.y);
     // A lantern: the jelly glows from inside, milky and soft, brightest in a core under the apex,
     // fading to gentle transparency at the edges.
-    float coreGlow = exp(-sq(in.s / 0.42));
+    // The inner dome (stomach and gonads): a soft round glow inside under the apex, found by
+    // how close the view ray passes to it, not painted on the surface.
+    float3x3 rotC = float3x3(U.bellModel[0].xyz, U.bellModel[1].xyz, U.bellModel[2].xyz);
+    float3 camC = transpose(rotC) * (U.camPos.xyz - U.bellModel[3].xyz);
+    float3 rayC = normalize(in.object - camC);
+    float3 domeC = float3(0.0, U.bellA.z + (U.bellB.y - U.bellA.z) * 0.62, 0.0);
+    float tC = max(dot(domeC - camC, rayC), 0.0);
+    float dC = length(camC + rayC * tC - domeC) / (U.bellA.x * 0.36);
+    float coreGlow = exp(-dC * dC) * 1.3 + exp(-sq(in.s / 0.5)) * 0.15;
     float body = 0.06 + 0.3 * saturate(thick) + 0.9 * coreGlow;
     float edgeFade = smoothstep(0.05, 0.6, nv);
     float3 lantern = U.bellGlow.rgb * body * (0.45 + 0.55 * edgeFade) * (0.7 + 0.3 * U.mood3.w);
@@ -1122,7 +1132,11 @@ fragment float4 compositeFragment(FullscreenOut in [[stage_in]], constant Unifor
     c = mix(c, blurred, smoothstep(0.02, 0.5, coc));
     c += bloom.sample(lin, uv).rgb * U.post.x;
     c *= U.post.y;
-    c = aces(c);
+    // Hue-preserving tonemap: compress by the brightest channel so saturated emissives (the rim,
+    // the threads) keep their colour; only far past white do they bleach, as light really does.
+    float peak = max(max(c.r, c.g), c.b);
+    float3 hue = peak > 1e-5 ? c * (aces(float3(peak)).r / peak) : c;
+    c = mix(hue, aces(c), smoothstep(4.0, 16.0, peak));
     float2 v = uv - 0.5;
     c *= 1.0 - U.post.w * smoothstep(0.25, 0.85, length(v * float2(1.0, 0.7)));
     c = pow(c, float3(1.0 / 2.2));
