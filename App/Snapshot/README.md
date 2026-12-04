@@ -9,7 +9,7 @@ App/Snapshot/render.sh [name]   # writes App/Snapshot/out/<name>*.png and prints
 
 It compiles `App/Phren/Renderer.metal` and `App/Phren/Egg.metal` into one library with
 `xcrun metal` and builds this package. `Sources/Snapshot` holds symlinks to the app's `Body.swift`,
-`Scene.swift`, `Renderer.swift`, `Meshes.swift`, `Flora.swift`, `Surface.swift`, `Expression.swift` and `World.swift`, so what it
+`Scene.swift`, `Renderer.swift`, `Meshes.swift`, `Flora.swift`, `Surface.swift`, `Expression.swift`, `Dreams.swift`, `DreamLight.swift` and `World.swift`, so what it
 renders is the app code, not a copy. `main.swift` holds the scenes, and `ExpressionScenes.swift` the body-language ones:
 
 | File | Shows |
@@ -33,6 +33,7 @@ renders is the app code, not a copy. `main.swift` holds the scenes, and `Express
 | `.feelings.png` | body language (`ExpressionScenes.swift`): calm, excited, afraid, sleepy, joyful, curious, shy, content, staged by pressures |
 | `.light.png` | the light language: greeting, joy, curiosity, fear, contentment, sleep, its song, a first, a thought, the beat, eye contact, face down |
 | `.startle.png` | a sudden loud sound: before, the flinch, fleeing, curled, settled |
+| `.dreams.png`, `.dreams.shapes.png`, `.dreams.tone.png`, `.dreams.strip.png`, `.dreams.cell.png` | dreams (`DreamScenes.swift`, `DreamLight.swift`): each memory motif mid-dream, each shape, troubled to warm, one whole dream wide (fade in, camera push, fade out), and on a new cell. `render.sh dreams` renders only these |
 
 GPU times are taken from `MTLCommandBuffer.gpuStartTime`/`gpuEndTime` over 240 frames at
 1320x2868, at native scale and at the shipping 0.67 scale with MetalFX. A Mac GPU is not an iPhone:

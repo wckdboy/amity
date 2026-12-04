@@ -37,7 +37,7 @@ targets:
         # ProMotion: without this, iPhone apps are capped at 60 Hz.
         CADisableMinimumFrameDurationOnPhone: true
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
-        NSCameraUsageDescription: Phren hatches from one moment you show it, and afterwards glances out to see the light, whether you are there, where you look and whether you smile. It keeps only what it noticed, never the picture.
+        NSCameraUsageDescription: Phren hatches from one moment you show it, and afterwards glances out to see the light, whether you are there, where you look and whether you smile. When you let it, it swims out into your room and sees it through the camera. It keeps only what it noticed, never the picture or the room.
         NSMicrophoneUsageDescription: Phren listens for what kind of sound is around it, like rain, music or voices. It keeps the kind and how loud, never the sound.
         NSMotionUsageDescription: Phren feels how it is carried, your steps, the air pressure, and how much you moved while it was closed. It keeps the kind of movement, nothing more.
         NSLocationWhenInUseUsageDescription: Phren notices whether a place is new or familiar, and asks Apple for the weather where you are. It keeps a scrambled mark of the place, never where it is.
@@ -96,6 +96,8 @@ targets:
       - path: Phren/Senses/Hearing.swift
       - path: Phren/Body.swift
       - path: Phren/Expression.swift
+      - path: Phren/Dreams.swift
+      - path: Phren/DreamLight.swift
       - path: Phren/Flora.swift
       - path: Phren/Meshes.swift
       - path: Phren/Renderer.swift

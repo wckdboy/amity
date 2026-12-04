@@ -20,6 +20,11 @@ final class Store {
     /// Set when a creature file exists but could not be read and could not be set aside.
     /// While set, hatching and saving are blocked so the original file is never replaced.
     private(set) var recoveryProblem: String?
+    /// How long it slept while you were away, measured during the last catch-up. `serial` goes
+    /// up with each catch-up, so the dreamer sees each return once.
+    private(set) var awaySleep: (seconds: Int64, serial: Int)?
+    /// Its dreams (DreamKeeper.swift).
+    let dreams: DreamKeeper
 
     private var present = false
     private var clock: Task<Void, Never>?
@@ -43,8 +48,15 @@ final class Store {
         fileURL = TestMode.creatureFile(testMode: TestMode.isOn, base: base)
         try? FileManager.default.createDirectory(
             at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        dreams = DreamKeeper(directory: fileURL.deletingLastPathComponent())
         load()
+        dreams.start(self)
     }
+
+    /// The person is here: a session is open.
+    var isPresent: Bool { present }
+    /// Events are being applied off the main thread (a catch-up).
+    var isBusy: Bool { draining }
 
     var canHatch: Bool { loaded && life == nil && recoveryProblem == nil }
 
@@ -141,6 +153,19 @@ final class Store {
         enqueue(.sensed(sense))
     }
 
+    /// Records a dream (already validated by `DreamCheck`) through the serial event queue, now.
+    /// Returns the logged event, or nil if it was refused or a catch-up is running; then nothing
+    /// was recorded and the dreamer can try again later.
+    func imagine(_ thought: Thought) -> LoggedEvent? {
+        guard let before = life, !draining, pending.isEmpty else { return nil }
+        let count = before.log.count
+        enqueue(.imagined(thought))
+        guard let after = life, after.log.count == count + 1, let last = after.log.last,
+            case .imagined(let recorded) = last.event, recorded == thought
+        else { return nil }
+        return last
+    }
+
     /// Moves the creature to a newer rule version. The owner's choice (spec, contract rule 9);
     /// the migration is logged, so its history shows when its nature changed.
     func migrate(toRules version: Int) {
@@ -177,12 +202,16 @@ final class Store {
         Task {
             let result = await Task.detached(priority: .userInitiated) {
                 var copy = start
+                // Watch the time away pass, for a dream remembered from it; where the life ends
+                // up is the same (`AwaySleep.measure`).
+                let slept = AwaySleep.measure(&copy, until: batch[0].1)
                 let errors = Self.apply(batch, to: &copy)
-                return (copy, errors)
+                return (copy, errors, slept)
             }.value
             self.draining = false
             self.catchingUp = false
             if let error = result.1.first { self.lastError = error }
+            self.awaySleep = (result.2, (self.awaySleep?.serial ?? 0) + 1)
             self.commit(result.0)
             // Events that arrived during the catch-up.
             self.drain()

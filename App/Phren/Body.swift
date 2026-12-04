@@ -314,6 +314,9 @@ final class BodyModel {
     /// Parallax from the phone's tilt, relative to how it is usually held.
     private(set) var cameraTilt = CGVector.zero
     var framing: Float = 0
+    /// In the room, the AR camera (in body units) replaces the pool's camera, so touches, gaze and
+    /// approach all use the phone's real view. Set by the room each frame; nil in the pool.
+    var cameraOverride: Camera?
     /// Water displacement and velocity from tilting (slosh), and turbulence from shaking.
     private(set) var slosh = SIMD2<Float>()
     private var sloshVelocity = SIMD2<Float>()
@@ -572,8 +575,8 @@ final class BodyModel {
         now = date
         feelPhone(dt: dt)
         stepCameraRig(dt: dt)
-        camera = Camera(aspect: aspect, time: time, tilt: cameraTilt, framing: rig.framing, focus: rig.focus,
-                        focusSize: rig.size)
+        camera = cameraOverride ?? Camera(aspect: aspect, time: time, tilt: cameraTilt, framing: rig.framing,
+                                          focus: rig.focus, focusSize: rig.size)
         let p = state.pressures
         let activity = state.activity
         feelLooked(dt: dt)
@@ -1022,13 +1025,17 @@ final class BodyModel {
             let m = b.margin(theta)
             let anchor = b.toWorld(m)
             let out = simd_normalize(b.basis * SIMD3<Float>(cos(theta), 0, sin(theta)))
-            let rest = simd_normalize(down + out * (0.35 - 0.3 * q.curl))
+            // Tentacles fall in under the bell and stream back from its motion, not out like a cage.
+            let inward: SIMD3<Float> = out * (-0.18 - 0.1 * q.curl)
+            let wake: SIMD3<Float> = -velocity * 0.35
+            let rest = simd_normalize(down + inward + wake)
             let center = b.toWorld(SIMD3<Float>(0, b.cut, 0))
             step(&tentacles[k], anchor: anchor, rest: rest, seg: seg, dt: dt, stiffness: 0.12 * (1 - 0.6 * coil),
                  sink: 0.35 * (1 + 0.3 * q.trail), wave: 0.05 * Float(1 + p.arousal) * (1 - 0.5 * q.trail),
                  phase: Float(k) * 1.7, collide: true, curl: coil, twist: q.spiral, center: center, out: out)
         }
-        let oralSeg = b.R * Float(form?.oralLength ?? 1.2) / Float(Self.oralSegments) * max(Float(look.oralGate), 0.02)
+        // A long curtain: about 1.5 to 2.5 bell heights.
+        let oralSeg = b.R * Float(form?.oralLength ?? 1.2) * 2.3 / Float(Self.oralSegments) * max(Float(look.oralGate), 0.02)
         if oralArms.count != 4 {
             oralArms = (0..<4).map { _ in Chain(anchor: position, count: Self.oralSegments, spacing: oralSeg) }
         }

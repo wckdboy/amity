@@ -8,6 +8,7 @@ build="$here/.build"
 mkdir -p "$build" "$here/out"
 xcrun -sdk macosx metal -c "$here/../Phren/Renderer.metal" -o "$build/renderer.air"
 xcrun -sdk macosx metal -c "$here/../Phren/Egg.metal" -o "$build/egg.air"
-xcrun -sdk macosx metallib "$build/renderer.air" "$build/egg.air" -o "$build/phren.metallib"
+xcrun -sdk macosx metal -c "$here/../Phren/Room.metal" -o "$build/room.air"
+xcrun -sdk macosx metallib "$build/renderer.air" "$build/egg.air" "$build/room.air" -o "$build/phren.metallib"
 swift build --package-path "$here" -c release
 "$build/release/Snapshot" "$here/out" "$build/phren.metallib" "${1:-phren}"

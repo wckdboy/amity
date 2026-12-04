@@ -7,10 +7,11 @@ class PhrenUITestCase: XCTestCase {
     private(set) var app = XCUIApplication()
 
     @discardableResult
-    func launch(reset: Bool, hatch: Bool) -> XCUIApplication {
+    func launch(reset: Bool, hatch: Bool, extra: [String] = []) -> XCUIApplication {
         continueAfterFailure = false
         app = XCUIApplication()
         app.launchArguments = ["-PhrenTestMode"] + (reset ? ["-PhrenTestReset"] : []) + (hatch ? ["-PhrenTestHatch"] : [])
+            + extra
         app.launch()
         return app
     }

@@ -61,6 +61,23 @@ struct Camera: Sendable {
         invViewProj = viewProj.inverse
     }
 
+    /// A camera given by its matrices: in the room, ARKit's projection, and its view with the
+    /// creature's anchor and scale folded in, so everything else keeps working in body units.
+    init(view: simd_float4x4, proj: simd_float4x4, aspect: Float) {
+        self.view = view
+        self.proj = proj
+        viewProj = proj * view
+        invViewProj = viewProj.inverse
+        let inv = view.inverse
+        let e = inv.columns.3
+        eye = SIMD3<Float>(e.x, e.y, e.z) / max(e.w, 1e-6)
+        let f = inv.columns.2
+        let forward = -simd_normalize(SIMD3<Float>(f.x, f.y, f.z))
+        target = eye + forward
+        fovY = 2 * atan(1 / max(proj.columns.1.y, 1e-4))
+        self.aspect = aspect
+    }
+
     /// A ray through a scene point (0...1, y down).
     func ray(_ p: CGPoint) -> (origin: SIMD3<Float>, dir: SIMD3<Float>) {
         let x = Float(p.x) * 2 - 1, y = 1 - Float(p.y) * 2
@@ -141,6 +158,12 @@ struct FrameUniforms {
     var vortex = SIMD4<Float>()      // world xyz of the last touch, 0
     var surface = SIMD4<Float>()     // surface y, grid origin x, origin z, grid size
     var daylight = SIMD4<Float>()    // light, dark, 0, 0
+    /// The creature's palette (`Palette`): milky lantern glow of the bell, its hot rim, the
+    /// oral-arm curtain, the tentacles; all linear rgb, w unused.
+    var bellGlow = SIMD4<Float>()
+    var rimColor = SIMD4<Float>()
+    var armGlow = SIMD4<Float>()
+    var threadColor = SIMD4<Float>()
 
     typealias Six = (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>)
     static let six: Six = (SIMD4<Float>(), SIMD4<Float>(), SIMD4<Float>(), SIMD4<Float>(), SIMD4<Float>(), SIMD4<Float>())
@@ -175,4 +198,34 @@ enum Color3 {
 extension SIMD3 where Scalar == Float {
     var xyz1: SIMD4<Float> { SIMD4<Float>(x, y, z, 1) }
     func w(_ w: Float) -> SIMD4<Float> { SIMD4<Float>(x, y, z, w) }
+}
+
+/// The look of the creature in the owner's reference: a milky bell glowing from inside like a lit
+/// lantern, a hot saturated rim, a luminous oral-arm curtain, coloured glowing tentacles, all in
+/// deep blue water. Colours come from the genome's hues, read inside that language: the first
+/// hue at full saturation for the rim and threads, a pale wash of the second for the bell's glow.
+struct Palette: Sendable {
+    var bellGlow: SIMD3<Float>
+    var rim: SIMD3<Float>
+    var arm: SIMD3<Float>
+    var thread: SIMD3<Float>
+    /// The water: bright blue under the surface, near-black blue at depth.
+    var waterTop: SIMD3<Float>
+    var waterBottom: SIMD3<Float>
+
+    init(hues: [Double], saturation: Double, dim: Double) {
+        let h0 = hues.first ?? 0.9
+        let h1 = hues.count > 1 ? hues[1] : h0 + 0.08
+        rim = Color3.linear(h0, 0.92, 1)
+        thread = Color3.linear(h0 + 0.015, 0.88, 1)
+        let wash = Color3.linear(h1, 0.45 + 0.2 * saturation, 1)
+        bellGlow = SIMD3<Float>(repeating: 1) * 0.55 + wash * 0.45
+        arm = rim * 0.72 + bellGlow * 0.28
+        // The sea stays blue whatever the creature; its second hue only tints it a little.
+        let sea = Color3.linear(0.6, 0.97, 1)
+        let tint = Color3.linear(h1, 0.8, 1)
+        let water = sea * 0.95 + tint * 0.05
+        waterTop = water * Float(0.1 * dim)
+        waterBottom = water * Float(0.0035 * dim)
+    }
 }

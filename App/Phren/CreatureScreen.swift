@@ -9,12 +9,14 @@ struct CreatureScreen: View {
     @State private var bodyModel = BodyModel()
     @State private var touch = TouchReader()
     @State private var showingInspector = false
+    /// Into the room (ARRoom.swift): the creature leaves the glass and swims in the real room.
+    @State private var room = RoomSession()
 
     var body: some View {
         GeometryReader { geo in
             if let life = store.life {
                 ZStack {
-                    CreatureView(store: store, senses: senses, bodyModel: bodyModel, expressive: expressive)
+                    CreatureView(store: store, senses: senses, bodyModel: bodyModel, expressive: expressive, room: room)
                     Color.clear
                         .contentShape(Rectangle())
                         .gesture(
@@ -35,6 +37,35 @@ struct CreatureScreen: View {
                     }
                     touch.onPraise = { store.praise() }
                     touch.onInspector = { showingInspector = true }
+                    // The way into the room: a long press on the pool's surface (the top of the
+                    // screen), or a swipe up off it with the phone held upright. The same press, or
+                    // a swipe down from the top, brings it home.
+                    touch.onSurface = { swipe in
+                        switch room.phase {
+                        case .off:
+                            let gravity: SIMD3<Double> = senses.ambient().gravity
+                            let upright: Bool = gravity.y < -0.7
+                            let invited: Bool = swipe.isSwipe ? (upright && !swipe.down) : true
+                            guard invited, RoomSession.isSupported, let device = MTLCreateSystemDefaultDevice() else { return }
+                            room.enter(device: device)
+                        case .entering, .inside:
+                            if !swipe.isSwipe || swipe.down { room.leave() }
+                        case .leaving:
+                            break
+                        }
+                    }
+                    // The front camera can't look out while the back one looks at the room.
+                    room.onEntered = { senses.setCameraPaused(true) }
+                    room.onLeft = { senses.setCameraPaused(false) }
+                    if TestMode.isOn && ProcessInfo.processInfo.arguments.contains("-PhrenTestAdult") {
+                        bodyModel.maturityOverride = 3.5
+                    }
+                    if TestMode.isOn && ProcessInfo.processInfo.arguments.contains("-PhrenTestRoom") {
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(3))
+                            if let device = MTLCreateSystemDefaultDevice() { room.enter(device: device) }
+                        }
+                    }
                 }
                 .accessibilityElement()
                 .accessibilityLabel(Describe.state(life.state))
@@ -59,6 +90,10 @@ final class TouchReader {
     var onTouch: (Touch.Kind, Double) -> Void = { _, _ in }
     var onPraise: () -> Void = {}
     var onInspector: () -> Void = {}
+    /// A press or swipe on the pool's surface, the top strip of the screen (into the room and back).
+    var onSurface: ((isSwipe: Bool, down: Bool)) -> Void = { _ in }
+    private var startedOnSurface = false
+    private var startPoint = CGPoint.zero
 
     private var startedOnBody = false
     private var startDate = Date()
@@ -74,7 +109,16 @@ final class TouchReader {
             startedOnBody = body.touches(scene)
             startDate = Date()
             travelled = 0
-            if !startedOnBody {
+            startPoint = g.location
+            // The pool's surface: a strip near the top, below the system's own top-edge gestures.
+            startedOnSurface = !startedOnBody && scene.y > 0.06 && scene.y < 0.18
+            if startedOnSurface {
+                inspectorTask = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(0.9))
+                    guard let self, !Task.isCancelled, self.travelled < 12 else { return }
+                    self.onSurface((isSwipe: false, down: false))
+                }
+            } else if !startedOnBody {
                 // A long, still press on empty space opens the inspector.
                 inspectorTask = Task { [weak self] in
                     try? await Task.sleep(for: .seconds(1.2))
@@ -107,6 +151,10 @@ final class TouchReader {
         defer {
             lastPoint = nil
             body.finger = nil
+        }
+        if startedOnSurface && duration < 0.8 {
+            let dy = g.location.y - startPoint.y
+            if abs(dy) > 60 { onSurface((isSwipe: true, down: dy > 0)) }
         }
         guard startedOnBody else {
             if travelled < 12 && duration < 0.3 {

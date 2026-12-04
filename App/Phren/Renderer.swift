@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Metal
 import PhrenCore
@@ -32,6 +33,9 @@ final class Renderer {
 
     private var background, objects, snow, ribbons, bellBack: MTLRenderPipelineState
     private var copy, bellFront, planula, cilia, sparks: MTLRenderPipelineState
+    private var roomBackground: MTLRenderPipelineState
+    /// Stand-in for ARKit's environment probe when there is none.
+    private let emptyCube: MTLTexture
     private var down, up, composite, present: MTLRenderPipelineState
     private let alwaysWrite, lessWrite, lessRead, noDepth: MTLDepthStencilState
 
@@ -122,7 +126,12 @@ final class Renderer {
         bellFront = try pipeline("bellVertex", "bellFrontFragment", format: hdr, depth: true, samples: 4, blend: .over, label: "bell front")
         planula = try pipeline("planulaVertex", "planulaFragment", format: hdr, depth: true, samples: 4, blend: .over, label: "planula")
         cilia = try pipeline("ciliumVertex", "ciliumFragment", format: hdr, depth: true, samples: 4, blend: .additive, label: "cilia")
-        sparks = try pipeline("sparkVertex", "particleFragment", format: hdr, depth: true, samples: 4, blend: .additive, label: "sparks")
+        sparks = try pipeline("sparkVertex", "sparkFragment", format: hdr, depth: true, samples: 4, blend: .additive, label: "sparks")
+        roomBackground = try pipeline("fullscreenVertex", "roomBackgroundFragment", format: hdr, depth: true, label: "room")
+        let cube = MTLTextureDescriptor.textureCubeDescriptor(pixelFormat: .rgba8Unorm, size: 1, mipmapped: false)
+        cube.usage = .shaderRead
+        guard let emptyCube = device.makeTexture(descriptor: cube) else { throw RendererError.setup("cube") }
+        self.emptyCube = emptyCube
         down = try pipeline("fullscreenVertex", "downsampleFragment", format: hdr, depth: false, label: "bloom down")
         up = try pipeline("fullscreenVertex", "upsampleFragment", format: hdr, depth: false, label: "bloom up")
         composite = try pipeline("fullscreenVertex", "compositeFragment", format: .rgba8Unorm, depth: false, label: "composite")
@@ -181,12 +190,16 @@ final class Renderer {
 
     /// Encodes one frame into `commandBuffer`, ending in `output` (a drawable or offscreen texture).
     /// Waits if three frames are already in flight.
-    func encode(_ commandBuffer: MTLCommandBuffer, state: CreatureState, genome: Genome, body: BodyModel, output: MTLTexture) {
+    func encode(_ commandBuffer: MTLCommandBuffer, state: CreatureState, genome: Genome, body: BodyModel, output: MTLTexture,
+                room: RoomInput? = nil) {
         frameSemaphore.wait()
         let sem = frameSemaphore
         let timing = self.timing
+        // The room's camera and depth textures stay alive until the GPU is done with them.
+        let keep = KeepAlive(room?.keepAlive ?? [])
         commandBuffer.addCompletedHandler { cb in
             timing.record(cb.gpuEndTime - cb.gpuStartTime)
+            keep.release()
             sem.signal()
         }
         frameIndex = (frameIndex + 1) % Self.inFlight
@@ -203,10 +216,19 @@ final class Renderer {
             }
         }
         var U = uniforms(state: state, genome: genome, body: body)
+        let inRoom = (room?.blend ?? 0) > 0
+        var R = RoomUniforms(room: room, time: Float(body.time))
+        let rSize = MemoryLayout<RoomUniforms>.stride
+        if let room, inRoom {
+            // The real camera has its own optics and exposure: no depth of field or vignette, a
+            // little bloom; the creature exposed to match the room.
+            U.dof.z = 0
+            U.post = SIMD4<Float>(0.02, room.exposure, 0.008, 0)
+        }
         let ribbonIndexCount = fillRibbons(state: state, genome: genome, body: body, vertices: ribbonBuffers[frameIndex],
                                            indices: ribbonIndexBuffers[frameIndex])
         let sparkCount = fillSparks(state: state, body: body, buffer: sparkBuffers[frameIndex])
-        let objectCount = fillObjects(state: state, genome: genome, buffer: objectBuffers[frameIndex])
+        let objectCount = inRoom ? (beads: 0, rings: 0) : fillObjects(state: state, genome: genome, buffer: objectBuffers[frameIndex])
         let uSize = MemoryLayout<FrameUniforms>.stride
         // The expression lane's light language for the bell (Expression.swift).
         var X = body.expressionLight
@@ -224,11 +246,23 @@ final class Renderer {
         p1.depthAttachment.storeAction = .store
         if let e = commandBuffer.makeRenderCommandEncoder(descriptor: p1) {
             e.label = "scene"
-            e.setRenderPipelineState(background)
-            e.setFragmentTexture(surfaceTexture, index: 0)
             e.setDepthStencilState(alwaysWrite)
             e.setFragmentBytes(&U, length: uSize, index: 0)
-            e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            let fullRoom = inRoom && (room?.pour ?? 0) >= 1.05
+            if !fullRoom {
+                e.setRenderPipelineState(background)
+                e.setFragmentTexture(surfaceTexture, index: 0)
+                e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            }
+            if let room, inRoom {
+                // The room behind it: the camera image and the real depth, as the water pours out.
+                e.setRenderPipelineState(roomBackground)
+                e.setFragmentBytes(&R, length: rSize, index: 2)
+                e.setFragmentTexture(room.camera, index: 0)
+                e.setFragmentTexture(room.cameraChroma ?? room.camera, index: 1)
+                e.setFragmentTexture(room.depth ?? room.camera, index: 2)
+                e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            }
 
             if objectCount.beads + objectCount.rings > 0 {
                 e.setRenderPipelineState(objects)
@@ -251,15 +285,19 @@ final class Renderer {
             e.setRenderPipelineState(snow)
             e.setDepthStencilState(lessRead)
             e.setVertexBytes(&U, length: uSize, index: 0)
-            e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: 1500)
+            // In the room, the snow thins to a few luminous motes.
+            e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: inRoom ? 240 : 1500)
 
             if ribbonIndexCount > 0 {
                 // Flora, oral arms and tentacles: one indexed draw.
                 e.setRenderPipelineState(ribbons)
-                e.setDepthStencilState(lessWrite)
+                // Translucent folds overlap themselves: test depth, never write it, or the layers
+                // occlude each other triangle by triangle into hatching.
+                e.setDepthStencilState(lessRead)
                 e.setVertexBuffer(ribbonBuffers[frameIndex], offset: 0, index: 0)
                 e.setVertexBytes(&U, length: uSize, index: 1)
                 e.setFragmentBytes(&U, length: uSize, index: 0)
+                e.setFragmentBytes(&X, length: xSize, index: 1)  // a dream glows through the arms
                 e.drawIndexedPrimitives(type: .triangle, indexCount: ribbonIndexCount, indexType: .uint32,
                                         indexBuffer: ribbonIndexBuffers[frameIndex], indexBufferOffset: 0)
             }
@@ -298,7 +336,10 @@ final class Renderer {
 
             e.setFragmentBytes(&U, length: uSize, index: 0)
             e.setFragmentBytes(&X, length: xSize, index: 1)
+            e.setFragmentBytes(&R, length: rSize, index: 2)
             e.setFragmentTexture(scene, index: 0)
+            e.setFragmentTexture(depth, index: 1)
+            e.setFragmentTexture(room?.environment ?? emptyCube, index: 2)
             // The planula first, so a bell fading in during the change lies over it.
             if planulaWeight > 0 {
                 e.setRenderPipelineState(planula)
@@ -538,9 +579,12 @@ final class Renderer {
         U.lightDir = simd_normalize(SIMD3<Float>(0.25, 1, 0.15)).w(0.25 + 1.0 * wLight)
         let dim = Double(0.5 + 0.6 * wLight)
         let h1 = g.hues[1]
-        // Deep water, nearly black: the genome's second hue, high up where the light comes from.
-        var top = Color3.linear(h1, 0.6, 0.2 * dim), bottom = Color3.linear(h1, 0.55, 0.03 * dim)
-        let green = SIMD3<Float>(0.012, 0.03, 0.01) * nutrients * (1 - winter)
+        _ = h1
+        // Deep saturated blue water, bright up toward the surface, near-black blue at depth.
+        // At night, near black: only its glow and the flora's light the water.
+        let palette = Palette(hues: g.hues, saturation: g.saturation, dim: Double(0.08 + 0.92 * wLight * wLight))
+        var top = palette.waterTop, bottom = palette.waterBottom
+        let green = SIMD3<Float>(0.004, 0.012, 0.004) * nutrients * (1 - winter)
         // Summer water is warmer and greener; winter water colder and bluer.
         let warmCold = (season - 0.5) * (1 - winter)
         top += green + SIMD3<Float>(0.004, 0.003, -0.004) * warmCold * 2 + SIMD3<Float>(-0.002, 0.0, 0.006) * winter
@@ -548,6 +592,10 @@ final class Renderer {
         U.waterTop = simd_max(top, SIMD3<Float>(repeating: 0)).w(1)
         U.waterBottom = simd_max(bottom, SIMD3<Float>(repeating: 0)).w(1)
         U.fog = (bottom * 0.55 + top * 0.45).w(0.05 + 0.13 * (1 - clarity) * (1 - 0.5 * winter))
+        U.bellGlow = palette.bellGlow.w(1)
+        U.rimColor = palette.rim.w(1)
+        U.armGlow = palette.arm.w(1)
+        U.threadColor = palette.thread.w(1)
         U.worldA = SIMD4<Float>(clarity, nutrients, wLight, season)
         U.worldB = SIMD4<Float>(winter, ripple, 0, 0)
         U.look = SIMD4<Float>(Float(body.look.pigment), Float(body.look.vivid), Float(body.look.softness), Float(body.look.organs))
@@ -559,7 +607,7 @@ final class Renderer {
         U.bellA = SIMD4<Float>(b.R * shrink, b.H * shrink, b.cut * shrink, b.phiMax)
         U.bellB = SIMD4<Float>(b.innerR * shrink, b.innerH * shrink, b.innerPhiMax, Float(form.jiggle))
         U.bellC = SIMD4<Float>(b.contraction, Float(stage.arms), Float(stage.web), stage.arms > 0.5 ? 8 : Float(form.scallops))
-        U.bellD = SIMD4<Float>(Float(form.scallopDepth * stage.dome) * 0.5, Float(form.canals), form.branched ? 1 : 0, Float(stage.canals))
+        U.bellD = SIMD4<Float>(Float(0.03 + form.scallopDepth * 0.6) * Float(stage.dome), Float(form.canals), form.branched ? 1 : 0, Float(stage.canals))
         U.bellE = SIMD4<Float>(Float(stage.margin), Float(stage.gonads), Float(form.gonadShape), Float(form.gonadSize))
         let light = (0.45 + 0.55 * p.arousal + 0.2 * p.curiosity) * (sleeping ? 0.35 : 1) * (night ? 0.7 : 1)
         let ripple0 = Float(g.ripplePhases.first ?? 0)
@@ -574,7 +622,8 @@ final class Renderer {
         U.planula = SIMD4<Float>(b.R * 0.95, b.R * 0.62, body.spin, Float(min(max(body.maturity, 0), 1)))
         let focus = simd_length(cam.eye - body.position)
         U.dof = SIMD4<Float>(focus, 1.2 + b.R, 1, 0)
-        U.post = SIMD4<Float>(0.06, 0.85 + 0.3 * wLight, 0.02, 0.4)
+        // Generous soft bloom on the rim, core and arms; a strong vignette.
+        U.post = SIMD4<Float>(0.16, 1.05 + 0.35 * wLight, 0.018, 0.62)
         U.seabed = SIMD4<Float>(Water.seabedY, (0.25 + 0.9 * wLight) * (1 - 0.4 * winter), renderScale, min(ripple + body.loudness, 1.5))
 
         // Day and night blend from the world's light: in the dark the creature and its flora are
@@ -626,7 +675,7 @@ final class Renderer {
                              indexCapacity: Self.maxRibbonIndices, eye: body.camera.eye)
         glow.removeAll(keepingCapacity: true)
         let g = genome.body
-        if let world = state.world {
+        if let world = state.world, (body.cameraOverride == nil) {
             Flora.build(world: world, traces: state.traces, time: body.time, slosh: body.slosh, turbulence: body.turbulence, flow: flow,
                         tint: Color3.linear(g.hues[1], 0.6, 1), writer: &w, glow: &glow, scratch: &scratch)
         }
@@ -654,25 +703,43 @@ final class Renderer {
             return smooth[...]
         }
         if grownO > 0.03 {
-            // Oral arms take the body's pigment.
-            let armColor = (Color3.linear(g.hues[0], 0.35 + 0.5 * Double(pigment), 1) * (0.5 + 0.5 * pigment)
-                + SIMD3<Float>(1, 0.95, 0.9) * (0.5 - 0.4 * pigment)).w(1)
+            // The oral arms are the hero: a voluminous, ruffled curtain glowing from within. Each
+            // arm is three overlapping frilled ribbons, wide and lobed, so it reads as folds of
+            // tissue with depth rather than a line.
+            let palette = Palette(hues: g.hues, saturation: g.saturation, dim: 1)
+            let tinted = palette.arm * (0.75 + 0.25 * pigment)
+            let armColor = tinted.w(1)
+            let wide = R * (0.17 + 0.07 * frill)
             for (k, arm) in body.oralArms.enumerated() where arm.points.count > 1 {
-                let phase = Float(k) * 1.9
-                w.strand(smoothed(arm.points), kind: 1, id: Float(k), color: armColor, alpha: grownO, width: { f in
-                    // Wide near the mouth, tapering; the ribbon twists, narrowing where it turns edge-on.
-                    let twist = abs(cos(f * 5 + phase + t * 0.3)) * 0.7 + 0.3
-                    return R * 0.11 * (1 - 0.55 * f) * (0.4 + 0.6 * grownO) * twist * min(f * 8 + 0.2, 1)
-                }, ruffle: { f, i in
-                    let a = R * 0.035 * frill * sin(Float(i) * 0.45 + t * 1.1 + phase) * (0.3 + f)
-                    let b = R * 0.035 * frill * sin(Float(i) * 0.55 - t * 0.9 + phase * 0.7) * (0.3 + f)
-                    return (a, b)
-                })
+                for layer in 0..<3 {
+                    let phase: Float = Float(k) * 1.9 + Float(layer) * 2.3
+                    let lw: Float = 1.0 - 0.22 * Float(layer)
+                    let id: Float = Float(k * 3 + layer)
+                    w.strand(smoothed(arm.points), kind: 1, id: id, color: armColor, alpha: grownO, width: { f in
+                        let wobble: Float = sin(f * 5.3 + phase) * sin(f * 3.1 - phase * 0.7)
+                        let lobes: Float = 0.7 + 0.3 * wobble
+                        let ramp: Float = min(f * 5, 1)
+                        let taper: Float = (1 - 0.55 * f) * (0.3 + 0.7 * ramp * ramp * (3 - 2 * ramp))
+                        let grown: Float = 0.4 + 0.6 * grownO
+                        return wide * lw * lobes * taper * grown
+                    }, ruffle: { f, i in
+                        let fi = Float(i)
+                        let amp: Float = R * 0.1 * (0.5 + frill) * (0.25 + f)
+                        // Crumpled frills: two frequencies, slow drift.
+                        let a1: Float = sin(fi * 0.37 + t * 0.9 + phase) + 0.45 * sin(fi * 0.91 - t * 0.6 + phase * 1.7)
+                        let b1: Float = sin(fi * 0.43 - t * 0.8 + phase * 0.7) + 0.45 * sin(fi * 0.83 + t * 0.5 + phase)
+                        // Each layer drifts to one side and back, so the curtain has depth and twists.
+                        let side: Float = R * 0.22 * ((Float(layer) - 1) + 0.6 * sin(f * 4.2 + phase + t * 0.2))
+                        return (amp * a1 + side, amp * b1 - side)
+                    })
+                }
             }
         }
         if grownT > 0.03 {
-            let width = max(R * 0.011, 0.006)
-            let c2 = Color3.linear(g.hues[2], 0.35, 1).w(1), c1 = Color3.linear(g.hues[1], 0.35, 1).w(1)
+            let width = max(R * 0.009, 0.006)
+            // Thin glowing threads in the rim's hot colour.
+            let threads = Palette(hues: g.hues, saturation: g.saturation, dim: 1).thread
+            let c2 = threads.w(1), c1 = (threads * 0.85 + SIMD3<Float>(1, 0.5, 0.7) * 0.15).w(1)
             for (k, c) in body.tentacles.enumerated() where c.points.count > 1 {
                 w.strand(smoothed(c.points), kind: 0, id: Float(k), color: k % 2 == 0 ? c2 : c1, alpha: min(grownT, 1),
                          width: { f in width * (1 - 0.55 * f) })
@@ -702,7 +769,7 @@ final class Renderer {
             out[n] = SparkInstance(position: p.position.w(p.size), color: p.color.w(0), velocity: SIMD4<Float>())
             n += 1
         }
-        for trace in state.traces where trace.kind == .scribble {
+        for trace in state.traces where trace.kind == .scribble && body.cameraOverride == nil {
             let v = Float(trace.variant % 1000) / 1000
             let base = tracePoint(trace)
             for i in 0..<18 where n < Self.maxSparks {
@@ -796,6 +863,66 @@ struct SparkInstance {
     var position: SIMD4<Float>
     var color: SIMD4<Float>
     var velocity: SIMD4<Float>
+}
+
+/// What the room gives the renderer each frame, as plain Metal values (no ARKit here, so the
+/// macOS harness can fake it): the camera image, LiDAR depth, the environment probe, how the
+/// image maps to the screen, the projection, and the light.
+struct RoomInput {
+    /// The camera image: luma (with `cameraChroma`) or RGB (without).
+    var camera: MTLTexture
+    var cameraChroma: MTLTexture?
+    /// Depth in metres, aligned with the camera image.
+    var depth: MTLTexture?
+    /// A cube map of the room, for reflections.
+    var environment: MTLTexture?
+    /// From the view's normalized coordinates (0...1, y down) to the camera image's.
+    var imageFromView: CGAffineTransform
+    /// The camera's projection, in metres.
+    var projection: simd_float4x4
+    var metresPerUnit: Float
+    /// Exposure for the creature, matched to the room's light.
+    var exposure: Float
+    var whiteBalance: SIMD3<Float>
+    /// 0 a dark room, 1 a bright one.
+    var ambientLight: Float
+    /// 0 in the pool, 1 in the room.
+    var blend: Float
+    /// Whether the creature is drawn in the room's view yet (after the water has poured out).
+    var creatureInRoom: Bool
+    /// The waterline as the pool empties or refills, 0 (top) to 1.1 (all room).
+    var pour: Float
+    /// Objects (camera textures) to keep alive until the GPU is done.
+    var keepAlive: [AnyObject] = []
+}
+
+/// Mirrors `RoomUniforms` in Renderer.metal and Room.metal.
+struct RoomUniforms {
+    var mode = SIMD4<Float>()
+    var image0 = SIMD4<Float>()
+    var image1 = SIMD4<Float>()
+    var projZ = SIMD4<Float>()
+    var ambient = SIMD4<Float>()
+    var splash = SIMD4<Float>()
+
+    init(room: RoomInput?, time: Float) {
+        guard let room else { return }
+        let t = room.imageFromView
+        mode = SIMD4<Float>(room.creatureInRoom ? 1 : 0, room.pour, room.cameraChroma != nil ? 1 : 0, room.depth != nil ? 1 : 0)
+        image0 = SIMD4<Float>(Float(t.a), Float(t.c), Float(t.tx), 0)
+        image1 = SIMD4<Float>(Float(t.b), Float(t.d), Float(t.ty), 0)
+        let p = room.projection
+        projZ = SIMD4<Float>(p.columns.2.z, p.columns.3.z, room.metresPerUnit, room.environment != nil ? 1 : 0)
+        ambient = room.whiteBalance.w(room.ambientLight)
+        splash = SIMD4<Float>(1, 0.45, time, 0)
+    }
+}
+
+/// Holds objects until a command buffer completes. Only released from the completion handler.
+final class KeepAlive: @unchecked Sendable {
+    private var objects: [AnyObject]
+    init(_ objects: [AnyObject]) { self.objects = objects }
+    func release() { objects.removeAll() }
 }
 
 struct ObjectInstance {
