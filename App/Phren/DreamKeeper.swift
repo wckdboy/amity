@@ -48,14 +48,29 @@ struct DreamContext: Sendable {
     var day: [String]
     /// The last few dreams: shape and tone.
     var recent: [(shape: DreamShape, tone: Double)]
-    /// A lean for tonight, chosen by the app's own randomness, so dreams don't settle into one.
+    /// A lean for tonight, chosen by the app's own randomness among those that fit the day, so
+    /// dreams don't settle into one.
     var lean: String
-
-    static let leans = ["tender", "restless", "strange", "longing", "playful", "uneasy", "peaceful", "curious"]
+    /// What the day says the dream should feel like; the proposal is steered toward it.
+    var mood: DreamMood
+    /// The rough and gentle moments of the day, by kind, for the model.
+    var felt: [String]
 
     @MainActor
-    static func make(_ life: Life, records: [DreamRecord], lean: String) -> DreamContext {
+    static func make(
+        _ life: Life, records: [DreamRecord], trajectory: [Pressures],
+        using rng: inout some RandomNumberGenerator
+    ) -> DreamContext {
         let s = life.state
+        let moments = DreamMoment.read(life.log, now: s.tick)
+        let mood = DreamMood.make(
+            moments: moments, pressures: s.pressures, roughness: s.bond.roughness, trajectory: trajectory,
+            memories: s.memories.map(DreamMemory.init), now: s.tick)
+        var felt: [String] = []
+        for kind in DreamMoment.Kind.allCases {
+            let n = moments.filter { $0.kind == kind }.count
+            if n > 0 { felt.append("\(kind.rawValue) \(n)") }
+        }
         var touches: [Touch.Kind: Int] = [:]
         var praise = 0
         var sensed: [String] = []
@@ -79,8 +94,10 @@ struct DreamContext: Sendable {
             return (r.shape, t.tone)
         }
         return DreamContext(
-            offered: DreamMemory.offered(from: s), now: s.tick, pressures: s.pressures, trust: s.bond.trust,
-            familiarity: s.bond.familiarity, day: day, recent: recent.map { (shape: $0.0, tone: $0.1) }, lean: lean)
+            offered: DreamMemory.offered(from: s, mood: mood), now: s.tick, pressures: s.pressures,
+            trust: s.bond.trust, familiarity: s.bond.familiarity, day: day,
+            recent: recent.map { (shape: $0.0, tone: $0.1) },
+            lean: mood.leans.randomElement(using: &rng) ?? "", mood: mood, felt: felt)
     }
 }
 
@@ -109,9 +126,10 @@ enum Imagination {
         While it sleeps, choose which of its real memories it dreams about, how the dream feels, one \
         symbol for it, and how it moves. Use only memory ids from the list.
         Strong memories and firsts come back more often, but a quiet one can surface too.
-        Tone: let it follow what the memories were and how it has been. Scares, being shaken and unease \
-        make troubled dreams (below 0); being held, stroked, praised, reunions and warmth make warm ones \
-        (above 0). Use the whole range; a dream is rarely exactly 0.
+        Tone: let it follow what really happened today and how it has been. A rough day (shaken, dropped, \
+        startled, scared) makes a troubled dream (below 0) that goes back to those scares; a gentle day \
+        (held, stroked, praised, reunions, warmth) makes a warm one (above 0). You are given tonight's \
+        tone from what happened: stay close to it. A dream is rarely exactly 0.
         Shapes: returning (going back to a moment again), falling (sinking, losing hold), warmth \
         (being close, glowing), chase (something quick, pursuing or fleeing), drifting (slow, floating), \
         rain (many small things falling softly). Vary the shape from night to night: avoid the shapes \
@@ -120,10 +138,12 @@ enum Imagination {
 
     /// The context the model sees, as plain data.
     static func prompt(_ c: DreamContext) -> String {
-        var lines = ["Memories (id: kind, how long ago, strength):"]
+        var lines = ["Memories (id: kind, how it felt, how long ago, strength):"]
         for m in c.offered {
             let kept = m.pinned ? ", kept" : ""
-            lines.append(String(format: "%lld: %@, %@ ago, %.2f%@", m.id, DreamWords.kind(m.kind),
+            let affect = m.motif.affect
+            let felt = affect < 0 ? "frightening" : affect >= 0.6 ? "warm" : "calm"
+            lines.append(String(format: "%lld: %@, %@, %@ ago, %.2f%@", m.id, DreamWords.kind(m.kind), felt,
                                 DreamWords.ago(c.now - m.tick), m.salience, kept))
         }
         let p = c.pressures
@@ -131,6 +151,13 @@ enum Imagination {
                             + "fatigue %.2f, curiosity %.2f. Trust %.2f, familiarity %.2f.",
                             p.valence, p.unease, p.warmth, p.arousal, p.fatigue, p.curiosity, c.trust, c.familiarity))
         lines.append("The last day: " + (c.day.isEmpty ? "quiet." : c.day.joined(separator: ", ") + "."))
+        if !c.felt.isEmpty { lines.append("Moments that moved it: " + c.felt.joined(separator: ", ") + ".") }
+        let target = Int((c.mood.target * 10).rounded())
+        var tonight = "Today felt \(c.mood.word). Tonight's tone: about \(target) (from -10 to 10)."
+        if let lead = c.mood.lead(in: c.offered) {
+            tonight += " It should return to memory \(lead.id) (\(DreamWords.kind(lead.kind)))."
+        }
+        lines.append(tonight)
         if !c.recent.isEmpty {
             let r = c.recent.map { String(format: "%@ (tone %+.0f)", $0.shape.rawValue, $0.tone * 10) }
             lines.append("Its last dreams: " + r.joined(separator: ", ") + ".")
@@ -218,6 +245,10 @@ final class DreamKeeper {
     @ObservationIgnored private var awaySeen = 0
     @ObservationIgnored private var playing: (cue: DreamCue, start: Date)?
     @ObservationIgnored private var wasPlaying = false
+    /// How its pressures ran while the app was open (and dreams on), a sample a minute, for the
+    /// mood. In memory only.
+    @ObservationIgnored private var trajectory: [Pressures] = []
+    @ObservationIgnored private var sampledAt: Date?
 
     init(directory: URL) {
         recordsURL = directory.appending(path: "dreams.json")
@@ -256,6 +287,7 @@ final class DreamKeeper {
         let seconds = lastObserved.map { now.timeIntervalSince($0) } ?? 0
         lastObserved = now
         guard enabled, let store, let life = store.life, store.isPresent, !store.isBusy, !imagining else { return }
+        sample(life.state.pressures, at: now)
         // Once on opening, after a sleep while you were away: a dream remembered from last night,
         // recorded now (the log never goes back in time).
         if let away = store.awaySleep, away.serial != awaySeen {
@@ -269,6 +301,14 @@ final class DreamKeeper {
         if schedule.observe(asleep: asleep, seconds: seconds) { imagine(requireSleep: true) }
     }
 
+    /// Keeps a sample a minute of how it has been, the last four hours of it.
+    private func sample(_ pressures: Pressures, at now: Date) {
+        if let last = sampledAt, now.timeIntervalSince(last) < 60 { return }
+        sampledAt = now
+        trajectory.append(pressures)
+        if trajectory.count > 240 { trajectory.removeFirst(trajectory.count - 240) }
+    }
+
     /// Test mode only: dream now, whatever the schedule says.
     func dreamNow() {
         guard TestMode.isOn else { return }
@@ -278,7 +318,7 @@ final class DreamKeeper {
     /// Asks the model (off the main thread), falls back to the rules, validates, records.
     private func imagine(requireSleep: Bool) {
         guard let store, let life = store.life, !imagining else { return }
-        let context = DreamContext.make(life, records: records, lean: DreamContext.leans.randomElement(using: &rng) ?? "")
+        let context = DreamContext.make(life, records: records, trajectory: trajectory, using: &rng)
         let offered = context.offered
         guard !offered.isEmpty else { return }
         imagining = true
@@ -286,18 +326,20 @@ final class DreamKeeper {
             let proposed = await Task.detached(priority: .utility) {
                 await Imagination.propose(context)
             }.value
-            self.finish(proposed, offered: offered, requireSleep: requireSleep)
+            self.finish(proposed, offered: offered, mood: context.mood, requireSleep: requireSleep)
         }
     }
 
-    private func finish(_ proposed: DreamProposal?, offered: [DreamMemory], requireSleep: Bool) {
+    private func finish(_ proposed: DreamProposal?, offered: [DreamMemory], mood: DreamMood, requireSleep: Bool) {
         defer { imagining = false }
         guard let store, let life = store.life else { return }
         if requireSleep && !(life.state.activity == .sleep || Self.testSleep) { return }
         let existing = Set(life.state.memories.map(\.id))
-        var dream = proposed.flatMap { DreamCheck.validate($0, offered: offered, existing: existing) }
+        // The model's dream, bent toward what happened today (tone, a fitting memory), then checked.
+        let steered = proposed.map { mood.steer($0, offered: offered, using: &rng) }
+        var dream = steered.flatMap { DreamCheck.validate($0, offered: offered, existing: existing) }
         if proposed != nil && dream == nil { lastProblem = "The model's dream named no real memory; dreamt by rules." }
-        if dream == nil, let ruled = RuleDreamer.dream(from: offered, using: &rng) {
+        if dream == nil, let ruled = RuleDreamer.dream(from: offered, mood: mood, using: &rng) {
             dream = DreamCheck.validate(ruled, offered: offered, existing: existing)
         }
         guard let dream else { return }

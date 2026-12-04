@@ -181,13 +181,212 @@ struct DreamMemory: Equatable, Sendable {
         self.init(id: m.id, kind: m.kind, tick: m.tick, salience: m.salience, pinned: m.pinned)
     }
 
-    /// The memories a dream may draw on: the most salient, firsts and other kept ones first.
-    static func offered(from state: CreatureState, limit: Int = 12) -> [DreamMemory] {
-        let ranked = state.memories.sorted {
-            let a = $0.salience + ($0.pinned ? 0.3 : 0), b = $1.salience + ($1.pinned ? 0.3 : 0)
-            return a != b ? a > b : $0.id < $1.id
+    /// The memories a dream may draw on: the most salient, firsts and other kept ones first, and,
+    /// after a day that felt one way, recent memories that felt the same way (a rough day brings
+    /// its scares up past the old firsts).
+    static func offered(from state: CreatureState, mood: DreamMood = .neutral, limit: Int = 12) -> [DreamMemory] {
+        let scored = state.memories.map { m -> (DreamMemory, Double) in
+            let d = DreamMemory(m)
+            return (d, d.salience + (d.pinned ? 0.3 : 0) + mood.relevance(of: d))
         }
-        return ranked.prefix(limit).map(DreamMemory.init)
+        let ranked = scored.sorted { $0.1 != $1.1 ? $0.1 > $1.1 : $0.0.id < $1.0.id }
+        return ranked.prefix(limit).map(\.0)
+    }
+}
+
+// MARK: How the day felt
+
+/// Something that happened lately that colours tonight's dream, read from the log.
+struct DreamMoment: Equatable, Sendable {
+    enum Kind: String, CaseIterable, Sendable {
+        case shaken, dropped, startled, poked, stroked, held, praised, rocked
+    }
+
+    var kind: Kind
+    /// How strong it was, 0...1.
+    var strength: Double
+    /// Seconds before now.
+    var age: Int64
+
+    /// How it felt, signed: rough things below 0, gentle ones above. Rough weighs more.
+    var feeling: Double {
+        let s = min(max(strength, 0), 1)
+        switch kind {
+        case .shaken: return -(0.6 + 0.6 * s)
+        case .dropped: return -(0.5 + 0.5 * s)
+        case .startled: return -0.6 * s
+        case .poked: return -0.1 * s
+        case .stroked: return 0.3 * (0.5 + s)
+        case .held: return 0.4
+        case .praised: return 0.45
+        case .rocked: return 0.25 * (0.5 + s)
+        }
+    }
+
+    /// The moments of the last `window` seconds before `now`, oldest first. A loud sound out of
+    /// quiet counts as a startle, read the way the core reads it.
+    static func read(_ log: [LoggedEvent], now: Int64, window: Int64 = 86_400) -> [DreamMoment] {
+        var start = log.endIndex
+        while start > log.startIndex && log[start - 1].tick >= now - window { start -= 1 }
+        var out: [DreamMoment] = []
+        var lastSound = 0.0
+        for e in log[start...] where e.tick <= now {
+            let age = now - e.tick
+            switch e.event {
+            case .touch(let t):
+                let kind: Kind = switch t.kind {
+                case .shake: .shaken
+                case .poke: .poked
+                case .stroke: .stroked
+                case .hold: .held
+                }
+                out.append(DreamMoment(kind: kind, strength: t.strength, age: age))
+            case .praise:
+                out.append(DreamMoment(kind: .praised, strength: 1, age: age))
+            case .sensed(let x) where x.channel == .handling && (x.kind == "dropped" || x.kind == "rocked"):
+                out.append(DreamMoment(kind: x.kind == "dropped" ? .dropped : .rocked, strength: x.level, age: age))
+            case .sensed(let x) where x.channel == .sound:
+                let sudden = PortableMath.clamp((x.level - lastSound - 0.25) / 0.5) * PortableMath.smoothstep(0.5, 0.9, x.level)
+                if sudden > 0.2 { out.append(DreamMoment(kind: .startled, strength: sudden, age: age)) }
+                lastSound = x.level
+            default:
+                break
+            }
+        }
+        return out
+    }
+}
+
+/// What the day says tonight's dream should feel like: a target tone and how sure of it the day
+/// is. Derived from the log, the creature's pressures (and how they ran while the app watched)
+/// and its recent memories. App-side only: it steers a proposal before the dream is recorded,
+/// and the recorded `Thought` is what replay uses.
+struct DreamMood: Equatable, Sendable {
+    /// Where the dream's tone should sit, -1...1.
+    var target: Double
+    /// How strongly the day says so, 0...1: how tightly the dream is held to the target, and how
+    /// much matching memories are favoured.
+    var certainty: Double
+    /// Recency-weighted rough and gentle experience, for the model's context.
+    var rough: Double
+    var gentle: Double
+    /// The tick the mood was read at.
+    var now: Int64
+
+    static let neutral = DreamMood(target: 0, certainty: 0, rough: 0, gentle: 0, now: 0)
+
+    /// Half the weight after this many seconds.
+    static let halfLife = 4.0 * 3600
+
+    static func recency(_ age: Int64) -> Double { 1 / (1 + Double(max(age, 0)) / halfLife) }
+
+    /// How the pressures feel, -1...1.
+    static func feeling(_ p: Pressures, roughness: Double = 0) -> Double {
+        let valence = (p.valence - 0.5) * 1.4
+        let felt = valence + 0.5 * p.warmth - 0.9 * p.unease - 0.4 * min(max(roughness, 0), 1)
+        return min(max(felt, -1), 1)
+    }
+
+    static func make(
+        moments: [DreamMoment], pressures: Pressures, roughness: Double, trajectory: [Pressures] = [],
+        memories: [DreamMemory], now: Int64, window: Int64 = 86_400
+    ) -> DreamMood {
+        var rough = 0.0, gentle = 0.0
+        for m in moments {
+            let w = recency(m.age) * m.feeling
+            if w < 0 { rough -= w } else { gentle += w }
+        }
+        // Frightening memories of the day that still matter: a scare stays after the shaking is
+        // over. (Warm memories are mostly old firsts; the warm side is what happened.)
+        for m in memories where now - m.tick <= window && m.motif.affect < 0 {
+            rough -= 0.4 * m.salience * recency(now - m.tick) * m.motif.affect
+        }
+        let total = rough + gentle
+        let balance = (gentle - rough) / max(total, 0.75)
+        let evidence = total / (total + 1)
+        // How it has been inside: now, and how it ran while watched (later samples count more).
+        var inside = feeling(pressures, roughness: roughness)
+        if !trajectory.isEmpty {
+            var sum = 0.0, weights = 0.0
+            for (i, p) in trajectory.enumerated() {
+                let w = Double(i + 1)
+                sum += w * feeling(p)
+                weights += w
+            }
+            inside = 0.5 * inside + 0.5 * sum / weights
+        }
+        let target = min(max(0.8 * evidence * balance + 0.2 * inside, -1), 1)
+        let certainty = min(max(evidence, 0.5 * abs(inside)), 1)
+        return DreamMood(target: target, certainty: certainty, rough: rough, gentle: gentle, now: now)
+    }
+
+    /// How much this memory belongs in tonight's dream beyond its salience: memories that felt
+    /// like the day did, recent ones most.
+    func relevance(of m: DreamMemory) -> Double {
+        let agreement = max(0, m.motif.affect * target)
+        guard agreement > 0 else { return 0 }
+        return 2 * certainty * agreement * (0.4 + 0.6 * Self.recency(now - m.tick))
+    }
+
+    /// How far the tone may stray from the target: free on a quiet day, narrow after a clear one.
+    var spread: Double { 1 - 0.8 * min(max(certainty, 0), 1) }
+
+    /// A tone held within `spread` of the target.
+    func hold(_ tone: Double) -> Double {
+        let t = tone.isNaN ? target : tone
+        return min(max(target + min(max(t - target, -spread), spread), -1), 1)
+    }
+
+    /// Whether the day is clear enough that the dream should return to something that felt the
+    /// same way.
+    var isClear: Bool { certainty >= 0.35 && abs(target) >= 0.25 }
+
+    /// The offered memory that best fits tonight, if the day is clear: for a rough day, the most
+    /// fitting scare.
+    func lead(in offered: [DreamMemory]) -> DreamMemory? {
+        guard isClear else { return nil }
+        let fitting = offered.filter { $0.motif.affect * target > 0 }
+        return fitting.max { a, b in
+            let ra = relevance(of: a) + 0.1 * a.salience, rb = relevance(of: b) + 0.1 * b.salience
+            return ra != rb ? ra < rb : a.id > b.id
+        }
+    }
+
+    /// Bends a proposal (the model's or the rules') toward what happened: tone held near the
+    /// target, a fitting memory among its references when it has none, and no warm glow for a
+    /// troubled dream. References only ever come from `offered`; `DreamCheck` still validates.
+    func steer(_ p: DreamProposal, offered: [DreamMemory], using rng: inout some RandomNumberGenerator) -> DreamProposal {
+        var out = p
+        out.tone = hold(p.tone)
+        if let lead = lead(in: offered) {
+            let byID = Dictionary(offered.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+            let fits = p.memoryRefs.contains { byID[$0].map { $0.motif.affect * target > 0 } ?? false }
+            if !fits {
+                out.memoryRefs = [lead.id] + p.memoryRefs.filter { $0 != lead.id }.prefix(DreamCheck.maxRefs - 1)
+            }
+        }
+        if out.tone < -0.3 && out.shape == .warmth {
+            out.shape = [.falling, .chase].randomElement(using: &rng) ?? .falling
+        } else if out.tone > 0.3 && out.shape == .falling {
+            out.shape = [.drifting, .warmth].randomElement(using: &rng) ?? .drifting
+        }
+        return out
+    }
+
+    static let allLeans = ["tender", "restless", "strange", "longing", "playful", "uneasy", "peaceful", "curious"]
+
+    /// Leans for tonight that fit the day.
+    var leans: [String] {
+        guard isClear else { return Self.allLeans }
+        return target < 0 ? ["uneasy", "restless", "strange", "longing"] : ["tender", "peaceful", "playful", "curious"]
+    }
+
+    /// A word for the day, for the model.
+    var word: String {
+        if !isClear { return "mixed or quiet" }
+        if target <= -0.5 { return "rough and frightening" }
+        if target < 0 { return "uneasy" }
+        return target >= 0.5 ? "warm and safe" : "gentle"
     }
 }
 
@@ -285,16 +484,19 @@ struct DreamSchedule: Equatable, Sendable {
 
 // MARK: The rule-based dreamer
 
-/// Dreams without the model: a few salient memories, weighted by how much they matter, a tone
-/// leaning toward how they felt, and a shape that suits them.
+/// Dreams without the model: a few salient memories, weighted by how much they matter and how
+/// well they fit the day, a tone leaning toward how they felt and how the day went, and a shape
+/// that suits them.
 enum RuleDreamer {
-    static func dream(from offered: [DreamMemory], using rng: inout some RandomNumberGenerator) -> DreamProposal? {
+    static func dream(
+        from offered: [DreamMemory], mood: DreamMood = .neutral, using rng: inout some RandomNumberGenerator
+    ) -> DreamProposal? {
         guard !offered.isEmpty else { return nil }
         let count = min(offered.count, Int.random(in: 1...DreamCheck.maxRefs, using: &rng))
         var pool = offered
         var picked: [DreamMemory] = []
         for _ in 0..<count {
-            let weights = pool.map { 0.15 + $0.salience + ($0.pinned ? 0.25 : 0) }
+            let weights = pool.map { 0.15 + $0.salience + ($0.pinned ? 0.25 : 0) + 2 * mood.relevance(of: $0) }
             let total = weights.reduce(0, +)
             var r = Double.random(in: 0..<total, using: &rng)
             var i = 0
@@ -305,11 +507,16 @@ enum RuleDreamer {
             picked.append(pool.remove(at: i))
         }
         let affect = picked.map(\.motif.affect).reduce(0, +) / Double(picked.count)
-        let tone = min(max(affect + Double.random(in: -0.25...0.25, using: &rng), -1), 1)
-        let lead = picked[0].motif
-        return DreamProposal(
-            memoryRefs: picked.map(\.id), tone: tone, glyph: DreamGlyph.forMotif(lead),
-            shape: shape(for: lead, tone: tone, using: &rng), source: .rules)
+        let felt = (1 - 0.6 * mood.certainty) * affect + 0.6 * mood.certainty * mood.target
+        let tone = mood.hold(min(max(felt + Double.random(in: -0.25...0.25, using: &rng), -1), 1))
+        let proposal = DreamProposal(
+            memoryRefs: picked.map(\.id), tone: tone, glyph: nil, shape: .drifting, source: .rules)
+        var steered = mood.steer(proposal, offered: offered, using: &rng)
+        let leadID = steered.memoryRefs.first
+        let lead = (offered.first { $0.id == leadID } ?? picked[0]).motif
+        steered.glyph = DreamGlyph.forMotif(lead)
+        steered.shape = shape(for: lead, tone: steered.tone, using: &rng)
+        return steered
     }
 
     static func shape(for motif: DreamMotif, tone: Double, using rng: inout some RandomNumberGenerator) -> DreamShape {
