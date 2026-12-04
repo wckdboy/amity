@@ -319,6 +319,14 @@ public enum RulesV1: LifeRules {
 
     // MARK: Events
 
+    /// RulesV1 predates senses and refuses them; it accepts everything else. Explicit here so a
+    /// change to the protocol's default can never alter how a V1 life is recorded or replayed.
+    /// Frozen like the rest of this file.
+    public static func refusal(of event: Event, in s: CreatureState) -> LifeError? {
+        if case .sensed = event { return .sensesNotSupported(ruleVersion: version) }
+        return nil
+    }
+
     public static func apply(_ event: Event, to s: inout CreatureState, genome: Genome) {
         let t = genome.temperament
         switch event {

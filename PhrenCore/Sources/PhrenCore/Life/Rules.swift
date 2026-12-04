@@ -21,7 +21,8 @@ public protocol LifeRules {
 }
 
 extension LifeRules {
-    /// Rule sets that predate senses (RulesV1) refuse them; everything else is accepted.
+    /// Default for rule sets that don't say: refuse senses, accept everything else. RulesV1 and
+    /// RulesV2 implement their own, so changing this changes neither.
     public static func refusal(of event: Event, in s: CreatureState) -> LifeError? {
         if case .sensed = event { return .sensesNotSupported(ruleVersion: version) }
         return nil
