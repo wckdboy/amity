@@ -208,6 +208,9 @@ final class Renderer {
         let sparkCount = fillSparks(state: state, body: body, buffer: sparkBuffers[frameIndex])
         let objectCount = fillObjects(state: state, genome: genome, buffer: objectBuffers[frameIndex])
         let uSize = MemoryLayout<FrameUniforms>.stride
+        // The expression lane's light language for the bell (Expression.swift).
+        var X = body.expressionLight
+        let xSize = MemoryLayout<ExpressionLight>.stride
         let planulaWeight = Float(body.stage.planula)
 
         // 1. Scene.
@@ -269,6 +272,7 @@ final class Renderer {
                 e.setVertexBuffer(bellVertices, offset: 0, index: 0)
                 e.setVertexBytes(&U, length: uSize, index: 1)
                 e.setFragmentBytes(&U, length: uSize, index: 0)
+                e.setFragmentBytes(&X, length: xSize, index: 1)
                 e.drawIndexedPrimitives(type: .triangle, indexCount: bellIndexCount, indexType: .uint32,
                                         indexBuffer: bellIndices, indexBufferOffset: 0)
             }
@@ -293,6 +297,7 @@ final class Renderer {
             e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
 
             e.setFragmentBytes(&U, length: uSize, index: 0)
+            e.setFragmentBytes(&X, length: xSize, index: 1)
             e.setFragmentTexture(scene, index: 0)
             // The planula first, so a bell fading in during the change lies over it.
             if planulaWeight > 0 {

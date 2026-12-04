@@ -49,6 +49,11 @@ struct Form: Equatable, Sendable {
         return t * t * (3 - 2 * t)
     }
 
+    static func smoothF(_ e0: Float, _ e1: Float, _ x: Float) -> Float {
+        let t = min(max((x - e0) / (e1 - e0), 0), 1)
+        return t * t * (3 - 2 * t)
+    }
+
     init(_ g: Genome.Body) {
         let round = Self.spread(g.roundness, mean: 0.85, amount: 0.1)
         let size = Self.spread(g.size, mean: 0.35, amount: 0.08)
@@ -128,19 +133,6 @@ struct Stage: Equatable, Sendable {
         pulseRate = (1.35 - 0.35 * s(1.5, 3, m)) * (1 - 0.3 * patina)
         pulseAmplitude = 0.95 - 0.2 * s(1.5, 3, m)
     }
-}
-
-/// What the phone feels right now, from `SensorHub`'s live values, as plain numbers: the body never
-/// sees CoreMotion or the microphone. View only; none of it becomes creature state.
-struct Ambient: Sendable {
-    /// Gravity in device coordinates, in g; zero when unknown.
-    var gravity = SIMD3<Double>()
-    /// How hard the person moves the phone, in g.
-    var shake = 0.0
-    /// Loudness around the phone, 0...1.
-    var loudness = 0.0
-    /// A face in front of the screen.
-    var face = false
 }
 
 /// How the body looks now: the genome's `Form`, the growth stage, and (from RulesV2 on) the form
@@ -369,11 +361,44 @@ final class BodyModel {
     private(set) var sparks: [Spark] = []
     static let maxSparks = 240
 
+    // Expression: body language from its feelings and the phone's live senses (Expression.swift).
+    let expression: ExpressionEngine
+    /// The latest imagined thought, if any; set by the view.
+    var thought: ThoughtCue?
+    /// Where the person's gaze meets the water, and whether it rests on the creature.
+    private(set) var eyeContact: Float = 0
+    private var gazeWorld: SIMD3<Float>?
+    private var now = Date(timeIntervalSince1970: 0)
+    private var cues: [Cue] = []
+    private var lastJolt = 0
+    private var lastStartle = 0
+    private var lastSurpriseCount = 0
+    private var swayOffset: Float = 0
+
     init(seed: UInt64? = nil) {
         var system = SystemRandomNumberGenerator()
-        rng = SplitMix(state: seed ?? system.next())
+        let s = seed ?? system.next()
+        rng = SplitMix(state: s)
+        expression = ExpressionEngine(seed: s)
         sparks.reserveCapacity(Self.maxSparks)
     }
+
+    /// Moments to be felt or heard (haptics, voice) since the last call. Tools that don't drain
+    /// them lose only the oldest.
+    func takeCues() -> [Cue] {
+        let out = cues + expression.takeCues()
+        cues.removeAll(keepingCapacity: true)
+        return out
+    }
+
+    private func cue(_ c: Cue) {
+        if cues.count > 32 { cues.removeFirst() }
+        cues.append(c)
+    }
+
+    /// The light language for the bell shader.
+    var expressionLight: ExpressionLight { expression.light }
+    var pose: Pose { expression.pose }
 
     private func random(_ lo: Float, _ hi: Float) -> Float { Float.random(in: lo...hi, using: &rng) }
 
@@ -395,6 +420,7 @@ final class BodyModel {
     // MARK: Touch
 
     func react(to kind: Touch.Kind) {
+        cue(.touched(kind))
         let at = finger.map { hitOrNearest($0) } ?? position
         switch kind {
         case .poke:
@@ -543,17 +569,23 @@ final class BodyModel {
         if stage.maturity != maturity { stage = Stage(maturity) }
         look = Look(stage: stage, grown: state.growth?.form)
         world = state.world
+        now = date
         feelPhone(dt: dt)
         camera = Camera(aspect: aspect, time: time, tilt: cameraTilt, framing: framing, focus: position, focusSize: bell.R)
         let p = state.pressures
         let activity = state.activity
+        feelLooked(dt: dt)
+        expression.step(dt: Double(dt), date: date, state: state, genome: genome, ambient: ambient,
+                        body: BodyContext(hold: hold, stroke: strokeLevel, eyeContact: eyeContact), thought: thought)
+        respond(state: state)
 
         if activity != lastActivity {
             lastActivity = activity
             pickTarget(for: activity, state: state)
             hesitateUntil = time + Double(random(0.3, 1.2)) * (0.6 + p.unease)
         }
-        if time > dwellUntil && wanders(activity) { pickTarget(for: activity, state: state) }
+        // Restless (falling air pressure) it moves on sooner.
+        if time > dwellUntil - Double(pose.restless) * 2 && wanders(activity) { pickTarget(for: activity, state: state) }
         if let finger, activity == .play || activity == .approach {
             target = clampToBox(fingerWorld(finger))
         }
@@ -587,8 +619,10 @@ final class BodyModel {
         let dome = Float(s.dome)
         let aspect = 0.16 + (aspectFull - 0.16) * dome
         var b = BellShape()
-        b.R = R0
-        b.H = R0 * aspect
+        // Posture: taller when curious, squashed when shy or sleepy.
+        let stretch = expression.pose.stretch
+        b.R = R0 * (1 - 0.35 * stretch)
+        b.H = R0 * aspect * (1 + stretch)
         b.cut = Float(form?.marginCut ?? 0) * dome * b.H
         b.innerR = b.R * (1 - Float(form?.wallSide ?? 0.1) - 0.05 * (1 - dome))
         b.innerH = b.H * (1 - Float(form?.wallTop ?? 0.3)) * dome + b.H * 0.45 * (1 - dome)
@@ -637,6 +671,58 @@ final class BodyModel {
         loudness += (Float(ambient.loudness) - loudness) * min(dt * 3, 1)
     }
 
+    // MARK: Being looked at, and live reactions
+
+    /// Where the person looks, from the face sense: a point in the water, and eye contact when the
+    /// gaze rests near the creature on screen.
+    private func feelLooked(dt: Float) {
+        guard let g = ambient.gaze else {
+            gazeWorld = nil
+            eyeContact = max(eyeContact - dt * 1.5, 0)
+            return
+        }
+        let screen = CGPoint(x: (g.x + 1) / 2, y: (1 - g.y) / 2)
+        let w = fingerWorld(screen)
+        gazeWorld = w
+        let me = camera.viewProj * SIMD4<Float>(position, 1)
+        let mx: Float = me.x / me.w, my: Float = me.y / me.w
+        let dx: Float = Float(g.x) - mx, dy: Float = Float(g.y) - my
+        let d: Float = (dx * dx + dy * dy).squareRoot()
+        let near: Float = d < 0.35 ? 1 : (d < 0.6 ? (0.6 - d) / 0.25 : 0)
+        eyeContact += (near - eyeContact) * min(dt * 3, 1)
+    }
+
+    /// The body's own response to live moments: a flinch and a burst of light at a sudden sound
+    /// or a hard shake, a playful hop at surprise. Light and motion only.
+    private func respond(state: CreatureState) {
+        let a = ambient
+        if a.jolt.count != lastJolt {
+            lastJolt = a.jolt.count
+            // A sharp shake of the phone floods it, as rough handling does.
+            flinch = 1
+            scatter = max(scatter, 1.4)
+            burst(at: position, strength: 0.5, warm: 0, scatter: 1.4)
+            throwSparks(from: position, count: 40, speed: 3, tone: 2)
+        }
+        if a.startle.count != lastStartle {
+            lastStartle = a.startle.count
+            let level = Float(expression.startled)
+            if state.activity != .sleep && level > 0.15 {
+                flinch = max(flinch, min(level * 1.1, 1))
+                squash = max(squash, 0.12 * level)
+                burst(at: position + axis * bell.H * 0.4, strength: 0.6 * level, warm: 0, scatter: 0.8 * level)
+            }
+        }
+        let surprised = ambient.surprise > 0.55 ? 1 : 0
+        if surprised != lastSurpriseCount {
+            lastSurpriseCount = surprised
+            if surprised == 1 && state.activity != .sleep {
+                squash = max(squash, 0.1)
+                throwSparks(from: position + axis * bell.H * 0.5, count: 30, speed: 1.6, tone: 0)
+            }
+        }
+    }
+
     // MARK: The pulse
 
     /// A beat is a quick contraction and a slow relaxation with a little jelly overshoot. Arousal
@@ -644,10 +730,14 @@ final class BodyModel {
     /// warm heartbeat.
     private func pulse(dt: Float, state: CreatureState) {
         let p = state.pressures
+        let q = pose
         let sleeping = state.activity == .sleep
         var rate = sleeping ? 0.07 : 0.3 + 0.85 * p.arousal - 0.12 * p.fatigue
+        // How it feels sets the pace and depth: slow and regular when calm, quick when excited,
+        // jets when afraid, long rests when sleepy (see `Pose`).
+        rate *= sleeping ? 1 : q.rate
         // Softer bodies flex deeper and slower.
-        var amp = stage.pulseAmplitude * (0.75 + 0.5 * look.softness)
+        var amp = stage.pulseAmplitude * (0.75 + 0.5 * look.softness) * q.amplitude
         if !sleeping && time > stallUntil && time > flutterUntil && Double(random(0, 1)) < Double(dt) * p.unease * 1.6 {
             if random(0, 1) < 0.5 {
                 stallUntil = time + Double(random(0.6, 1.8))
@@ -662,11 +752,41 @@ final class BodyModel {
         }
         rate = rate * Double(1 - hold) + 0.45 * Double(hold)
         rate *= stage.pulseRate * (1 - stage.planula)
+        // Music it likes: the pulse slides onto the beat (or every second or fourth beat, whichever
+        // is nearest its own pace) and keeps in phase with it.
+        var lockPull = 0.0
+        if q.beatLock > 0.02, let beat = ambient.beat, rate > 0.01, hold < 0.3 {
+            let hz = beat.bpm / 60
+            let divisor = [1.0, 2.0, 4.0].min { abs(log(hz / $0 / rate)) < abs(log(hz / $1 / rate)) } ?? 1
+            let beatRate = hz / divisor
+            rate += (beatRate - rate) * q.beatLock
+            let beats = now.timeIntervalSince(beat.anchor) * beatRate
+            var err = (beats - beats.rounded(.down)) - pulsePhase
+            err -= err.rounded()
+            lockPull = err * q.beatLock * 2.5
+        }
         pulseRate = rate
         pulseAmp += (amp - pulseAmp) * min(Double(dt) * 3, 1)
-        pulsePhase += Double(dt) * rate
-        if pulsePhase >= 1 { pulsePhase -= pulsePhase.rounded(.down) }
-        let x = pulsePhase
+        pulsePhase += Double(dt) * (rate + lockPull)
+        if pulsePhase >= 1 {
+            pulsePhase -= pulsePhase.rounded(.down)
+            if stage.planula < 0.9 { cue(.pulse(strength: pulseAmp, held: hold > 0.3)) }
+            // Sleepy: now and then a long rest before the next beat.
+            if q.pause > 0.2 && random(0, 1) < Float(q.pause) * 0.5 && time > stallUntil {
+                stallUntil = time + Double(random(1.2, 3.5)) * q.pause
+            }
+        }
+        if pulsePhase < 0 { pulsePhase += 1 }
+        lastContraction = contraction
+        contraction = Float(Self.beatShape(pulsePhase, double: q.doublePulse) * pulseAmp * (1 - stage.planula))
+        iridescence += dt * (0.12 + 0.5 * max(contraction, 0) + 0.3 * strokeLevel)
+        ciliaPhase += dt * Float(0.8 + 1.6 * p.arousal) * (sleeping ? 0.2 : 1)
+        spin += dt * (sleeping ? 0.01 : Float(0.04 + 0.08 * p.arousal))
+    }
+
+    /// One beat: a quick contraction and a slow relaxation with a little jelly overshoot; joyful,
+    /// a second, smaller contraction rides on the relaxation (a playful double pulse).
+    static func beatShape(_ x: Double, double: Double) -> Double {
         var shape: Double
         if x < 0.3 {
             let t = x / 0.3
@@ -677,11 +797,11 @@ final class BodyModel {
             // The jelly overshoots a little as it springs open, then settles.
             shape -= 0.14 * sin(.pi * min(t * 2.2, 1)) * exp(-2.5 * t)
         }
-        lastContraction = contraction
-        contraction = Float(shape * pulseAmp * (1 - stage.planula))
-        iridescence += dt * (0.12 + 0.5 * max(contraction, 0) + 0.3 * strokeLevel)
-        ciliaPhase += dt * Float(0.8 + 1.6 * p.arousal) * (sleeping ? 0.2 : 1)
-        spin += dt * (sleeping ? 0.01 : Float(0.04 + 0.08 * p.arousal))
+        if double > 0.01 && x > 0.42 && x < 0.68 {
+            let u = (x - 0.42) / 0.26
+            shape += double * 0.5 * sin(.pi * u) * sin(.pi * u)
+        }
+        return shape
     }
 
     // MARK: Forces
@@ -690,7 +810,7 @@ final class BodyModel {
     private func thrust(dt: Float) {
         let squeeze = max(contraction - lastContraction, 0)
         // Typed steps: as one expression this is too slow to type-check on CI's compiler.
-        let jet: Float = squeeze * 0.9 * bell.R
+        let jet: Float = squeeze * 0.9 * bell.R * (0.6 + 0.4 * pose.speed) * (1 + 0.6 * pose.flee)
         let glide: Float = Float(stage.planula) * 0.25 * bell.R * dt
         velocity += axis * (jet + glide)
     }
@@ -698,8 +818,18 @@ final class BodyModel {
     /// A gentle pull toward its goal between pulses; resting, it sinks very slowly.
     private func intentForce(state: CreatureState) -> SIMD3<Float> {
         guard time > hesitateUntil && state.activity != .sleep else { return SIMD3<Float>(0, -0.04, 0) }
-        let pull: Float = 0.25 * (1 - 0.7 * hold)
-        let toward: SIMD3<Float> = (target - position) * pull
+        let q = pose
+        // Feelings move the goal: up when curious or alert, down and back when shy, toward the
+        // glass when it attends; afraid, it flees low and far from the person.
+        var goal: SIMD3<Float> = target + SIMD3<Float>(0, q.rise, q.depth)
+        if q.flee > 0.05 {
+            let away = SIMD3<Float>(position.x < 0 ? -1.3 : 1.3, Water.box.yLow + 0.6, Water.box.zFar + 0.3)
+            let towardAway: SIMD3<Float> = (away - goal) * min(q.flee, 1)
+            goal += towardAway
+        }
+        goal = clampToBox(goal)
+        let pull: Float = 0.25 * (1 - 0.7 * hold) * q.speed
+        let toward: SIMD3<Float> = (goal - position) * pull
         return toward + SIMD3<Float>(0, -0.02, 0)
     }
 
@@ -717,6 +847,10 @@ final class BodyModel {
         let v = simd_length(velocity)
         if v > 2.5 { velocity *= 2.5 / v }
         position += (velocity + SIMD3<Float>(sloshVelocity.x, sloshVelocity.y, 0) * 0.8) * dt
+        // Walking: carried, it sways with the steps.
+        let swayStep: Float = pose.sway - swayOffset
+        swayOffset = pose.sway
+        position.x += swayStep
         position = clampToBox(position)
     }
 
@@ -746,7 +880,7 @@ final class BodyModel {
                 want = up + (simd_length(flat) > 1e-3 ? simd_normalize(flat) * 0.5 : .zero)
             }
         }
-        let fleeing = p.unease > 0.45 || state.activity == .hide
+        let fleeing = p.unease > 0.45 || state.activity == .hide || pose.flee > 0.3
         if let finger {
             let d = fingerWorld(finger) - position
             if simd_length(d) > 0.05 && !(fingerOnBody && hold > 0.2) {
@@ -768,8 +902,23 @@ final class BodyModel {
             }
             if faceTurning && !fleeing { want += toCam * 0.9 }
         }
+        // Body language (Expression.swift): it turns to the screen when it hears a voice, is looked
+        // at or listens closely; it follows your gaze into the water; it leans with its drift
+        // toward the compass and sways with your steps.
+        let q = pose
+        if !fleeing {
+            let attend: SIMD3<Float> = toCam * (q.attend * 0.8)
+            want += attend
+            if let g = gazeWorld, eyeContact < 0.5 {
+                let d: SIMD3<Float> = g - position
+                if simd_length(d) > 0.1 { want += simd_normalize(d) * 0.45 }
+            }
+        }
+        let lean = SIMD3<Float>(q.drift.x + q.sway * 0.8, 0, q.drift.y)
+        want += lean
         if sleeping { want = up + SIMD3<Float>(0.3, 0, 0.1) + SIMD3<Float>(0.05 * Float(sin(breathPhase)), 0, 0) }
-        want -= toCam * (Float(p.unease) * 0.3 + flinch * 0.6)
+        let shrink: Float = Float(p.unease) * 0.3 + flinch * 0.6 + q.flee * 0.5
+        want -= toCam * shrink
         want = simd_normalize(want)
         // Mostly upright: only fleeing turns it far from vertical.
         let limit: Float = fleeing ? 2.2 : 1.1 + 0.4 * Float(stage.arms)
@@ -800,7 +949,11 @@ final class BodyModel {
         let p = state.pressures
         let sleeping = state.activity == .sleep
         let count = form?.tentacles ?? 8
-        let wantReach = Float((sleeping ? 0.8 : max(0.25, 1 - p.unease * 0.6)) * look.tentacleGate) - flinch * 0.3
+        let q = pose
+        // Only a real fright or shyness coils them; a little only shortens them.
+        let coil = Form.smoothF(0.3, 0.8, q.curl)
+        let feel: Float = (1 - 0.75 * q.curl) * (1 + 0.25 * q.trail)
+        let wantReach = Float((sleeping ? 0.8 : max(0.25, 1 - p.unease * 0.6)) * look.tentacleGate) * feel - flinch * 0.3
         reach += (max(wantReach, 0.02) - reach) * min(dt * (wantReach < reach ? 3 : 0.6), 1)
         let b = bell
         let down = -axis
@@ -813,9 +966,11 @@ final class BodyModel {
             let m = b.margin(theta)
             let anchor = b.toWorld(m)
             let out = simd_normalize(b.basis * SIMD3<Float>(cos(theta), 0, sin(theta)))
-            let rest = simd_normalize(down + out * 0.35)
-            step(&tentacles[k], anchor: anchor, rest: rest, seg: seg, dt: dt, stiffness: 0.12,
-                 sink: 0.35, wave: 0.05 * Float(1 + p.arousal), phase: Float(k) * 1.7, collide: true)
+            let rest = simd_normalize(down + out * (0.35 - 0.3 * q.curl))
+            let center = b.toWorld(SIMD3<Float>(0, b.cut, 0))
+            step(&tentacles[k], anchor: anchor, rest: rest, seg: seg, dt: dt, stiffness: 0.12 * (1 - 0.6 * coil),
+                 sink: 0.35 * (1 + 0.3 * q.trail), wave: 0.05 * Float(1 + p.arousal) * (1 - 0.5 * q.trail),
+                 phase: Float(k) * 1.7, collide: true, curl: coil, twist: q.spiral, center: center, out: out)
         }
         let oralSeg = b.R * Float(form?.oralLength ?? 1.2) / Float(Self.oralSegments) * max(Float(look.oralGate), 0.02)
         if oralArms.count != 4 {
@@ -826,24 +981,45 @@ final class BodyModel {
             let local = SIMD3<Float>(cos(theta) * b.R * 0.08, b.cut + (b.innerH - b.cut) * 0.3, sin(theta) * b.R * 0.08)
             let out = simd_normalize(b.basis * SIMD3<Float>(cos(theta), 0, sin(theta)))
             step(&oralArms[k], anchor: b.toWorld(local), rest: simd_normalize(down + out * 0.12), seg: oralSeg, dt: dt,
-                 stiffness: 0.3, sink: 0.25, wave: 0.03, phase: Float(k) * 2.1, collide: false)
+                 stiffness: 0.3, sink: 0.25, wave: 0.03, phase: Float(k) * 2.1, collide: false,
+                 curl: coil * 0.7, twist: q.spiral * 0.8, center: b.toWorld(SIMD3<Float>(0, b.cut, 0)), out: out)
         }
     }
 
     /// One Verlet step: inertia, sinking against buoyancy, drag toward the water's flow, a travelling
     /// wave, a stiff root, length constraints and collision with the bell.
     private func step(_ c: inout Chain, anchor: SIMD3<Float>, rest: SIMD3<Float>, seg: Float, dt: Float,
-                      stiffness: Float, sink: Float, wave: Float, phase: Float, collide: Bool) {
+                      stiffness: Float, sink: Float, wave: Float, phase: Float, collide: Bool,
+                      curl: Float = 0, twist: Float = 0, center: SIMD3<Float>? = nil, out: SIMD3<Float>? = nil) {
         let n = c.points.count
         c.points[0] = anchor
         let t = Float(time)
+        // Body language: afraid, the tips curl in under the bell; playful, they turn in spirals.
+        let tangent: SIMD3<Float> = out.map { simd_cross(axis, $0) } ?? .zero
         for i in 1..<n {
             let fi = Float(i) / Float(n)
             let v = (c.points[i] - c.previous[i]) / dt
             c.previous[i] = c.points[i]
             let w = sin(t * 1.1 - fi * 5 + phase) * fi * wave
             let side = SIMD3<Float>(cos(phase), 0, sin(phase))
-            let a = SIMD3<Float>(0, -sink, 0) + (flow(c.points[i]) - v) * 2.6 + side * w * 20
+            let drift: SIMD3<Float> = (flow(c.points[i]) - v) * 2.6
+            var a: SIMD3<Float> = SIMD3<Float>(0, -sink, 0) + drift + side * (w * 20)
+            if curl > 0.01, let center, let out {
+                // Coiled up under the bell: each point is drawn toward a small helix hanging just
+                // below the margin's centre, tighter toward the tip.
+                let turn: Float = fi * 9 + phase
+                let ring: SIMD3<Float> = out * cos(turn) + tangent * sin(turn)
+                let radius: Float = bell.R * 0.32 * (1 - 0.6 * fi)
+                let drop: Float = bell.R * 0.15 + seg * Float(i) * 0.12
+                let coil: SIMD3<Float> = center - axis * drop + ring * radius
+                let hook: SIMD3<Float> = coil - c.points[i]
+                a += hook * (curl * 14 * min(fi * 3, 1))
+            }
+            if twist > 0.01, let out {
+                let ph: Float = t * 2.4 - fi * 7 + phase
+                let helix: SIMD3<Float> = tangent * sin(ph) + out * (cos(ph) * 0.6)
+                a += helix * (twist * 1.6 * fi)
+            }
             c.points[i] += v * dt * 0.985 + a * dt * dt
         }
         for i in 1..<5 {

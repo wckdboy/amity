@@ -588,8 +588,111 @@ float3 gonadGlow(float2 xz, constant Uniforms &U) {
     return c;
 }
 
+// MARK: Expression light (the expression lane's one hook; see Expression.swift)
+
+// Body language in light: patterns over the canals and margin for each feeling, its song, firsts
+// and thoughts, then the mood's colour over all of the bell's own light. Must match the Swift
+// struct `ExpressionLight`. Bound at fragment buffer 1 for the bell.
+struct ExpressionLight {
+    float4 a;   // greeting level, greeting age, joy sparkle, curiosity sweep
+    float4 b;   // sweep angle, fear strobe, contented wave, wave phase
+    float4 c;   // sleepy ember, song level, song angle, song hue
+    float4 d;   // first flash, first age, beat shimmer, blink
+    float4 e;   // thought level, thought pattern bits, thought tone, thought turn
+    float4 f;   // warm (+) / cool (-), desaturate, gain, inner glow
+    float4 g;   // eye contact, song note brightness, 0, 0
+    float4 h;
+};
+
+float3 expressionLight(float3 L, BellOut in, float canal, float ring, constant Uniforms &U, constant ExpressionLight &X) {
+    float t = U.camPos.w;
+    float s = in.s, th = in.theta;
+    // Patterns show along the canals and the margin, and faintly everywhere.
+    float lines = canal * 1.4 + ring + 0.04;
+    float3 warmC = float3(1.0, 0.7, 0.4);
+    float3 E = float3(0.0);
+    // Greeting: three rings running from the apex to the margin.
+    if (X.a.x > 0.001) {
+        float g = 0.0;
+        for (int k = 0; k < 3; k++) {
+            float r = X.a.y * 0.7 - float(k) * 0.22;
+            g += exp(-sq((s - r) / 0.05)) * step(0.0, r);
+        }
+        E += mix(U.hue2.rgb, float3(1.0, 0.9, 0.75), 0.4) * g * X.a.x * lines * 1.6;
+    }
+    // Joy: sparkles twinkling over the bell; more of them, the more joy.
+    if (X.a.z > 0.001) {
+        float2 cellJ = float2(th / TAU * 24.0, s * 10.0);
+        float hj = hash21(floor(cellJ));
+        // A point of light inside its cell, at a place of its own, never the cell's square.
+        float2 at = float2(hash11(hj * 91.0), hash11(hj * 37.0)) * 0.6 + 0.2;
+        float2 dj = (fract(cellJ) - at) * float2(1.0, 0.6);
+        float spark = exp(-dot(dj, dj) / 0.012);
+        float tw = pow(saturate(sin(t * (3.0 + 4.0 * hj) + hj * 40.0)), 8.0);
+        float3 sc = mix(spectrum(fract(hj * 3.0 + t * 0.1)), float3(1.0, 0.9, 0.6), 0.4);
+        E += sc * spark * tw * step(1.0 - X.a.z * 0.6, hj) * (0.3 + lines) * 2.2;
+    }
+    // Curiosity: a scanning sweep around the bell.
+    if (X.a.w > 0.001) {
+        float dS = abs(fract((th - X.b.x) / TAU + 0.5) - 0.5) * TAU;
+        E += float3(0.35, 0.85, 1.0) * exp(-sq(dS / 0.3)) * X.a.w * lines * 1.3;
+    }
+    // Fear: a low, irregular strobe of blue-white (its rate and depth are capped in Swift).
+    E += float3(0.6, 0.8, 1.0) * X.b.y * (canal * 1.2 + ring * 0.8) * 0.9;
+    // Contentment: one slow, wide band breathing down the bell.
+    if (X.b.z > 0.001) {
+        float band = exp(-sq((fract(s * 0.9 - X.b.w) - 0.5) / 0.18));
+        E += mix(U.hue0.rgb, warmC, 0.4) * band * X.b.z * (0.03 + lines * 0.5);
+    }
+    // Sleepy: slow embers on the canals.
+    if (X.c.x > 0.001) {
+        float he = hash11(floor(th / TAU * 16.0) * 13.0 + floor(s * 6.0));
+        float glowE = 0.5 + 0.5 * sin(t * (0.3 + 0.4 * he) + he * 30.0);
+        E += float3(1.0, 0.38, 0.12) * pow(glowE, 4.0) * step(0.55, he) * X.c.x * (canal * 2.0 + ring * 0.6 + 0.1) * 1.2;
+    }
+    // Its song: each note lights its own place round the margin, in its own hue.
+    if (X.c.y > 0.001) {
+        float dN = abs(fract((th - X.c.z) / TAU + 0.5) - 0.5) * TAU;
+        float3 sc = spectrum(fract(X.c.w + X.c.z / TAU * 0.5));
+        E += sc * exp(-sq(dN / 0.45)) * X.c.y * X.g.y * (ring * 1.5 + canal + 0.1 * (1.0 - s)) * 1.6;
+    }
+    // A first: everything flashes once, from the apex outward.
+    if (X.d.x > 0.001) {
+        float front = exp(-sq((s - X.d.y * 0.6) / 0.15));
+        E += spectrum(fract(s * 0.8 + th / TAU)) * (front + 0.3) * X.d.x * (0.4 + lines) * 1.5;
+    }
+    // The beat: a shimmer through the margin and canals.
+    E += spectrum(fract(th / TAU * 2.0 + t * 0.3)) * X.d.z * (ring * 1.4 + canal * 0.8) * 0.9;
+    // A thought: a constellation from the memories it is about, warm or cool by its tone.
+    if (X.e.x > 0.001) {
+        uint bits = uint(X.e.y);
+        float around = fract(th / TAU + X.e.w);
+        uint seg = uint(around * 12.0) % 12u;
+        uint row = s < 0.55 ? 0u : 1u;
+        float on = float((bits >> (seg + 12u * row)) & 1u);
+        float spot = exp(-sq((fract(around * 12.0) - 0.5) / 0.14)) * exp(-sq((s - (row == 0u ? 0.35 : 0.72)) / 0.06));
+        float3 tc = mix(float3(0.45, 0.6, 1.0), float3(1.0, 0.75, 0.45), 0.5 + 0.5 * X.e.z);
+        // Each lit place breathes on its own slow clock, so the constellation seems to think.
+        float breathe = 0.6 + 0.4 * sin(t * 0.9 + float(seg) * 1.7 + float(row) * 2.3);
+        E += tc * on * spot * breathe * X.e.x * 3.0;
+    }
+    // Eye contact: a soft glow when you look at it. Warmth: a glow from within.
+    E += mix(U.hue2.rgb, float3(1.0), 0.3) * X.g.x * (ring * 0.6 + canal * 0.3) * 0.8;
+    E += warmC * mix(U.hue0.rgb, float3(1.0), 0.5) * X.f.w * (1.0 - 0.6 * s) * 0.02 * (1.0 + in.side);
+
+    float3 c = L + E;
+    // The mood's colour: warm or cool, drained by unease, brightened or dimmed.
+    float w = X.f.x;
+    c *= float3(1.0 + 0.22 * w, 1.0 + 0.04 * w, 1.0 - 0.22 * w);
+    float grey = dot(c, float3(0.2126, 0.7152, 0.0722));
+    c = mix(c, float3(grey), X.f.y);
+    // A blink echoes yours: the margin dims for a moment.
+    c *= 1.0 - X.d.w * 0.7 * ring;
+    return max(c * X.f.z, 0.0);
+}
+
 // Light of the bell's own: iridescent canals, the glowing notched margin, gonads, touch light.
-float3 bellEmission(BellOut in, float nv, constant Uniforms &U) {
+float3 bellEmission(BellOut in, float nv, constant Uniforms &U, constant ExpressionLight &X) {
     float R = U.bellA.x;
     float3 L = float3(0.0);
     float3 o = in.object;
@@ -658,15 +761,16 @@ float3 bellEmission(BellOut in, float nv, constant Uniforms &U) {
     L += lum * (canal * 0.9 + ring * 0.8 + 0.07) * flood;
     // The young ephyra glows softly on its own.
     L += mix(U.hue0.rgb, float3(0.6, 0.9, 1.0), 0.5) * 0.02 * arms * (0.6 + 0.4 * glow);
-    return L;
+    return expressionLight(L, in, canal, ring, U, X);
 }
 
 // Back faces (the far wall and the inside of the near wall): their light, dimmed by the jelly in
 // front, laid over the scene before the front faces refract it.
-fragment float4 bellBackFragment(BellOut in [[stage_in]], constant Uniforms &U [[buffer(0)]]) {
+fragment float4 bellBackFragment(BellOut in [[stage_in]], constant Uniforms &U [[buffer(0)]],
+                                 constant ExpressionLight &X [[buffer(1)]]) {
     float3 V = normalize(U.camPos.xyz - in.world);
     float nv = saturate(abs(dot(normalize(in.normal), V)));
-    float3 e = bellEmission(in, nv, U) * 0.45;
+    float3 e = bellEmission(in, nv, U, X) * 0.45;
     float alpha = (0.05 + 0.08 * in.wall) * (1.0 - U.mood4.z);
     return float4(e * (1.0 - U.mood4.z), alpha);
 }
@@ -674,7 +778,7 @@ fragment float4 bellBackFragment(BellOut in [[stage_in]], constant Uniforms &U [
 // Front faces: glass. Screen-space refraction of the scene with dispersion, Fresnel reflection,
 // absorption tinted by the genome, light through the gonads, and the bell's own light.
 fragment float4 bellFrontFragment(BellOut in [[stage_in]], constant Uniforms &U [[buffer(0)]],
-                                  texture2d<float> scene [[texture(0)]]) {
+                                  constant ExpressionLight &X [[buffer(1)]], texture2d<float> scene [[texture(0)]]) {
     constexpr sampler lin(filter::linear, address::clamp_to_edge);
     float3 N = normalize(in.normal);
     float3 V = normalize(U.camPos.xyz - in.world);
@@ -735,7 +839,7 @@ fragment float4 bellFrontFragment(BellOut in [[stage_in]], constant Uniforms &U 
         c += col * (len / 8.0) / (hg * 1.77) * gain * (0.6 + 0.4 * U.mood3.x) * 0.4;
     }
 
-    c += bellEmission(in, nv, U);
+    c += bellEmission(in, nv, U, X);
     // Fresnel: the water and the light above, mirrored at grazing angles; a sharp highlight.
     float fres = 0.02 + 0.98 * pow(1.0 - nv, 5.0);
     float3 refl = environment(reflect(-V, N), U);
