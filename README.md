@@ -43,3 +43,10 @@ cd App && xcodegen generate && open Phren.xcodeproj
 
 Hidden gestures: a long, still press on empty space opens the inspector; a quick double tap
 beside it is praise for what it just did.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT), at your option. Unless you explicitly state otherwise, any contribution
+you intentionally submit for inclusion in this work, as defined in the Apache-2.0 license, is dual
+licensed as above, without any additional terms or conditions.

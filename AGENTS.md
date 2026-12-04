@@ -75,8 +75,8 @@ two PRs: core first, app second, based on the core branch.
 
 **Flow for every task.**
 
-1. Find or create the task's Plane work item (workspace `wckd`, project Lab, module amity) and
-   use its ID in the branch name, e.g. `lab-42-weather-sense`.
+1. Name the branch for the idea, e.g. `weather-sense`. This project is not tracked in Plane; if
+   the work comes from a GitHub issue, link it from the PR.
 2. Work in your own worktree: `./.agents/bin/eng worktree create <branch>`. Never edit the main
    checkout while other agents are running. At most four worktrees at once
    (`.agents/engineering.json`).
