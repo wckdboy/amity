@@ -246,6 +246,7 @@ struct RulesV2SenseTests {
         let mind = try #require(a.state.mind)
         #expect(mind.percepts.count == RulesV2.perceptCapacity)
         #expect(mind.noticed.count <= RulesV2.noticedCapacity)
+        #expect(mind.current.filter { $0.channel == .sound }.count == 1)
         #expect(mind.current.count <= Sense.Channel.allCases.count)
         #expect(try a.verifyReplay())
     }
