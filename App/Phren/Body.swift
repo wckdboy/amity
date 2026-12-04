@@ -130,6 +130,67 @@ struct Stage: Equatable, Sendable {
     }
 }
 
+/// What the phone feels right now, from `SensorHub`'s live values, as plain numbers: the body never
+/// sees CoreMotion or the microphone. View only; none of it becomes creature state.
+struct Ambient: Sendable {
+    /// Gravity in device coordinates, in g; zero when unknown.
+    var gravity = SIMD3<Double>()
+    /// How hard the person moves the phone, in g.
+    var shake = 0.0
+    /// Loudness around the phone, 0...1.
+    var loudness = 0.0
+    /// A face in front of the screen.
+    var face = false
+}
+
+/// How the body looks now: the genome's `Form`, the growth stage, and (from RulesV2 on) the form
+/// it has grown into, `PhrenCore.Form`, read as a medusa.
+struct Look: Sendable {
+    /// Bell radius relative to the genome's adult radius.
+    var size = 1.0
+    /// Multiplies the genome's bell height (elongation).
+    var height = 1.0
+    /// Multiplies tentacle length.
+    var tentacles = 1.0
+    /// Colour in the bell and oral arms, 0 glassy to 1 richly tinted.
+    var pigment = 0.3
+    /// Iridescence along the canals and margin.
+    var vivid = 0.7
+    /// How deeply and slowly the bell flexes each pulse.
+    var softness = 0.5
+    /// Gonad lobes, 0 to 6.
+    var organs = 4
+    /// Frost of age.
+    var patina = 0.0
+    /// How far tentacles and oral arms have come in, 0 to 1.
+    var tentacleGate = 1.0
+    var oralGate = 1.0
+
+    init() {}
+
+    /// From the stage alone (RulesV1 creatures, which do not grow), or from what it has grown into.
+    init(stage: Stage, grown: PhrenCore.Form?) {
+        guard let g = grown else {
+            size = stage.size
+            patina = stage.patina
+            tentacleGate = stage.tentacles
+            oralGate = stage.oral
+            return
+        }
+        // A growing creature's own form says when tentacles and arms have come in.
+        tentacleGate = Form.smooth(0, 0.15, g.tentacleLength) * (1 + 0.4 * stage.patina)
+        oralGate = Form.smooth(1.9, 2.6, stage.maturity)
+        size = 0.32 + 0.86 * g.size
+        height = 0.7 + 0.6 * g.elongation
+        tentacles = 0.35 + 1.3 * g.tentacleLength
+        pigment = g.pigment
+        vivid = g.combVividness
+        softness = g.softness
+        organs = g.organs
+        patina = max(g.patina, stage.patina * 0.3)
+    }
+}
+
 /// The bell's shape this frame, in world units, in its own object space: apex along +y, origin at
 /// the centre of the outer ellipsoid. `model` places it in the world.
 struct BellShape: Sendable {
@@ -240,18 +301,36 @@ final class BodyModel {
     private(set) var squash: Float = 0
     private(set) var flinch: Float = 0
 
-    /// Growth, 0 to 5: planula, ephyra, young medusa, medusa, elder. Set by the view.
-    /// Until the life core exposes `growth.maturity`, the app shows the adult medusa.
-    var maturity = 3.5
+    /// Growth, 0 to 5: planula, ephyra, young medusa, medusa, elder. Follows the creature's
+    /// `growth.maturity`, eased over a few seconds so a change of phase morphs and never pops.
+    /// RulesV1 creatures do not grow and stay adult (3.5). Tools may pin it with `maturityOverride`.
+    private(set) var maturity = 3.5
+    var maturityOverride: Double?
+    private var maturitySet = false
     private(set) var stage = Stage(3.5)
+    private(set) var look = Look()
+    /// The world it lives in (RulesV2), as last seen.
+    private(set) var world: PhrenCore.World?
     private(set) var form: Form?
     private var formSeed: UInt64?
 
     /// Viewport aspect (width over height), camera tilt for parallax, and how close the camera is
     /// framed on the creature (0 the whole water, 1 a close-up). Set by the view or the harness.
     var aspect: Float = 393.0 / 852.0
-    var cameraTilt = CGVector.zero
+    /// Live sensor values from the view (zero in tools that don't set them).
+    var ambient = Ambient()
+    /// Parallax from the phone's tilt, relative to how it is usually held.
+    private(set) var cameraTilt = CGVector.zero
     var framing: Float = 0
+    /// Water displacement and velocity from tilting (slosh), and turbulence from shaking.
+    private(set) var slosh = SIMD2<Float>()
+    private var sloshVelocity = SIMD2<Float>()
+    private(set) var turbulence: Float = 0
+    private(set) var loudness: Float = 0
+    private var restGravity: SIMD3<Double>?
+    private var smoothTilt = SIMD2<Double>()
+    private var faceTurnUntil = 0.0
+    private var faceTurning = false
     private(set) var camera = Camera(aspect: 393.0 / 852.0, time: 0, tilt: .zero, framing: 0, focus: .zero)
 
     // The pulse.
@@ -454,7 +533,17 @@ final class BodyModel {
             formSeed = genome.seed
             form = Form(genome.body)
         }
+        let wanted = maturityOverride ?? state.growth?.maturity ?? 3.5
+        if !maturitySet || maturityOverride != nil {
+            maturity = wanted
+            maturitySet = true
+        } else {
+            maturity += (wanted - maturity) * Double(min(dt / 2.5, 1))
+        }
         if stage.maturity != maturity { stage = Stage(maturity) }
+        look = Look(stage: stage, grown: state.growth?.form)
+        world = state.world
+        feelPhone(dt: dt)
         camera = Camera(aspect: aspect, time: time, tilt: cameraTilt, framing: framing, focus: position, focusSize: bell.R)
         let p = state.pressures
         let activity = state.activity
@@ -467,6 +556,10 @@ final class BodyModel {
         if time > dwellUntil && wanders(activity) { pickTarget(for: activity, state: state) }
         if let finger, activity == .play || activity == .approach {
             target = clampToBox(fingerWorld(finger))
+        }
+        // Gathering or building: it swims to the patch the life core chose.
+        if activity == .gather || activity == .build, let patch = state.world?.targetPatch {
+            target = clampToBox(Water.floor(x: patch.x, y: patch.y) + SIMD3<Float>(0, 1.4 + bell.R, 0))
         }
 
         feel(dt: dt)
@@ -489,8 +582,8 @@ final class BodyModel {
     private func updateBell() {
         let form = self.form
         let s = stage
-        let R0 = Water.sizeUnit * Float(form?.radiusScale ?? 0.2) * Float(s.size)
-        let aspectFull = Float(form?.bellAspect ?? 0.7)
+        let R0 = Water.sizeUnit * Float(form?.radiusScale ?? 0.2) * Float(look.size)
+        let aspectFull = Float(form?.bellAspect ?? 0.7) * Float(look.height)
         let dome = Float(s.dome)
         let aspect = 0.16 + (aspectFull - 0.16) * dome
         var b = BellShape()
@@ -513,6 +606,37 @@ final class BodyModel {
         bell = b
     }
 
+    // MARK: The phone in the hand
+
+    /// Tilt becomes parallax and a slosh of the water (it drifts with the tilt, then settles);
+    /// shaking becomes turbulence; loudness ripples the light. The rest pose adapts, so however
+    /// the phone is usually held reads as level.
+    private func feelPhone(dt: Float) {
+        let g = ambient.gravity
+        let known = simd_length(g) > 0.2
+        if known {
+            if let r = restGravity {
+                restGravity = r + (g - r) * Double(min(dt / 5, 1))
+            } else {
+                restGravity = g
+            }
+        }
+        let rest = restGravity ?? g
+        let delta = known ? g - rest : SIMD3<Double>()
+        // Roll (x) and pitch (z), relative to the rest pose.
+        let tilt = SIMD2<Double>(min(max(delta.x * 1.6, -1), 1), min(max(delta.z * 1.6, -1), 1))
+        smoothTilt += (tilt - smoothTilt) * Double(min(dt * 4, 1))
+        cameraTilt = CGVector(dx: smoothTilt.x, dy: smoothTilt.y)
+        // Slosh: the water is pushed toward the low side and swings back, a spring with a little
+        // overshoot.
+        let push = SIMD2<Float>(Float(delta.x), Float(-delta.z) * 0.6) * 1.4
+        sloshVelocity += ((push - slosh) * 6 - sloshVelocity * 2.2) * dt
+        slosh += sloshVelocity * dt
+        let shake = Float(max(ambient.shake - 0.06, 0))
+        turbulence += (min(shake * 3, 1.5) - turbulence) * min(dt * (shake > 0 ? 6 : 1.2), 1)
+        loudness += (Float(ambient.loudness) - loudness) * min(dt * 3, 1)
+    }
+
     // MARK: The pulse
 
     /// A beat is a quick contraction and a slow relaxation with a little jelly overshoot. Arousal
@@ -522,7 +646,8 @@ final class BodyModel {
         let p = state.pressures
         let sleeping = state.activity == .sleep
         var rate = sleeping ? 0.07 : 0.3 + 0.85 * p.arousal - 0.12 * p.fatigue
-        var amp = stage.pulseAmplitude
+        // Softer bodies flex deeper and slower.
+        var amp = stage.pulseAmplitude * (0.75 + 0.5 * look.softness)
         if !sleeping && time > stallUntil && time > flutterUntil && Double(random(0, 1)) < Double(dt) * p.unease * 1.6 {
             if random(0, 1) < 0.5 {
                 stallUntil = time + Double(random(0.6, 1.8))
@@ -586,9 +711,12 @@ final class BodyModel {
         if flinch > 0 {
             velocity += SIMD3<Float>(random(-1, 1), random(-1, 1), random(-1, 1)) * flinch * dt * 1.5
         }
+        if turbulence > 0.01 {
+            velocity += SIMD3<Float>(random(-1, 1), random(-1, 1), random(-1, 1)) * turbulence * dt * 6
+        }
         let v = simd_length(velocity)
         if v > 2.5 { velocity *= 2.5 / v }
-        position += velocity * dt
+        position += (velocity + SIMD3<Float>(sloshVelocity.x, sloshVelocity.y, 0) * 0.8) * dt
         position = clampToBox(position)
     }
 
@@ -609,7 +737,14 @@ final class BodyModel {
         var want = up + SIMD3<Float>(0.25 * Float(sin(time * 0.19)), 0, 0.15 * Float(sin(time * 0.13)))
         let toTarget = target - position
         if simd_length(toTarget) > bell.R * 0.6 && time > hesitateUntil && !sleeping {
-            want = up * 0.8 + simd_normalize(toTarget)
+            // Upward or sideways it swims apex first; downward it stays upright and sinks,
+            // steering only sideways, as a medusa does.
+            if toTarget.y >= 0 {
+                want = up * 0.8 + simd_normalize(toTarget)
+            } else {
+                let flat = SIMD3<Float>(toTarget.x, 0, toTarget.z)
+                want = up + (simd_length(flat) > 1e-3 ? simd_normalize(flat) * 0.5 : .zero)
+            }
         }
         let fleeing = p.unease > 0.45 || state.activity == .hide
         if let finger {
@@ -624,7 +759,15 @@ final class BodyModel {
             want += toCam * 0.5
         }
         // The young star shows its face: a flat ephyra turns its top a little toward the person.
-        want += toCam * 1.6 * Float(stage.arms * (1 - stage.planula))
+        want += toCam * 1.6 * Float(stage.arms * stage.arms * (1 - stage.planula))
+        // A face in front of the screen: now and then it turns its bell to face the person.
+        if ambient.face {
+            if time > faceTurnUntil {
+                faceTurning = random(0, 1) < 0.65
+                faceTurnUntil = time + Double(random(2.5, 6))
+            }
+            if faceTurning && !fleeing { want += toCam * 0.9 }
+        }
         if sleeping { want = up + SIMD3<Float>(0.3, 0, 0.1) + SIMD3<Float>(0.05 * Float(sin(breathPhase)), 0, 0) }
         want -= toCam * (Float(p.unease) * 0.3 + flinch * 0.6)
         want = simd_normalize(want)
@@ -647,18 +790,21 @@ final class BodyModel {
     /// A gentle water current: a few slow swirls, so nothing hangs dead still.
     private func flow(_ p: SIMD3<Float>) -> SIMD3<Float> {
         let t = Float(time)
-        return SIMD3<Float>(sin(p.y * 0.8 + t * 0.21), 0.4 * sin(p.z * 0.7 + t * 0.17), sin(p.x * 0.9 + t * 0.23)) * 0.06
+        let calm = SIMD3<Float>(sin(p.y * 0.8 + t * 0.21), 0.4 * sin(p.z * 0.7 + t * 0.17), sin(p.x * 0.9 + t * 0.23)) * 0.06
+        // Shaken: the water swirls. Tilted: it sloshes.
+        let swirl = SIMD3<Float>(sin(p.y * 2.3 + t * 3.1), sin(p.z * 2.1 + t * 2.7), sin(p.x * 2.6 + t * 3.4)) * turbulence * 0.9
+        return calm + swirl + SIMD3<Float>(sloshVelocity.x, sloshVelocity.y, 0)
     }
 
     private func stepChains(dt: Float, state: CreatureState) {
         let p = state.pressures
         let sleeping = state.activity == .sleep
         let count = form?.tentacles ?? 8
-        let wantReach = Float((sleeping ? 0.8 : max(0.25, 1 - p.unease * 0.6)) * stage.tentacles) - flinch * 0.3
+        let wantReach = Float((sleeping ? 0.8 : max(0.25, 1 - p.unease * 0.6)) * look.tentacleGate) - flinch * 0.3
         reach += (max(wantReach, 0.02) - reach) * min(dt * (wantReach < reach ? 3 : 0.6), 1)
         let b = bell
         let down = -axis
-        let seg = b.R * Float(form?.tentacleLength ?? 0.2) * max(reach, 0.02) * 0.6
+        let seg = b.R * Float(form?.tentacleLength ?? 0.2) * max(reach, 0.02) * 0.6 * Float(look.tentacles)
         if tentacles.count != count {
             tentacles = (0..<count).map { _ in Chain(anchor: position, count: Self.segments, spacing: seg) }
         }
@@ -671,7 +817,7 @@ final class BodyModel {
             step(&tentacles[k], anchor: anchor, rest: rest, seg: seg, dt: dt, stiffness: 0.12,
                  sink: 0.35, wave: 0.05 * Float(1 + p.arousal), phase: Float(k) * 1.7, collide: true)
         }
-        let oralSeg = b.R * Float(form?.oralLength ?? 1.2) / Float(Self.oralSegments) * max(Float(stage.oral), 0.02)
+        let oralSeg = b.R * Float(form?.oralLength ?? 1.2) / Float(Self.oralSegments) * max(Float(look.oralGate), 0.02)
         if oralArms.count != 4 {
             oralArms = (0..<4).map { _ in Chain(anchor: position, count: Self.oralSegments, spacing: oralSeg) }
         }
