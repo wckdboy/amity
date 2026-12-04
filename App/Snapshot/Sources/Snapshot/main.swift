@@ -472,4 +472,7 @@ MainActor.assumeIsolated {
         eggs.append(rr.cgImage!)
     }
     sheet(eggs, scale: 1, to: out(".egg"))
+
+    // Body language and the light language (ExpressionScenes.swift).
+    expressionSheets(o, life: awakeLife)
 }
