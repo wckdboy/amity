@@ -28,6 +28,8 @@ targets:
         UILaunchScreen:
           UIColorName: ""
         UIStatusBarHidden: true
+        # ProMotion: without this, iPhone apps are capped at 60 Hz.
+        CADisableMinimumFrameDurationOnPhone: true
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         NSCameraUsageDescription: Phren hatches from one moment you show it. It keeps only the colors, never the picture.
         ITSAppUsesNonExemptEncryption: false
