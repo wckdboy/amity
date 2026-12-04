@@ -156,8 +156,19 @@ public struct Life: Sendable {
         try record(.migrated(toRules: version), at: tick)
     }
 
-    /// Whether the current rules would take `channel` in now (rule version and phase of growth).
-    /// The app can ask this before sending a sense; `record` refuses one that isn't.
+    /// Whether a sense on `channel`, recorded at `tick`, would be taken in (rule version and phase
+    /// of growth at that tick). Exactly what `record(.sensed(...), at: tick)` will decide: it lets
+    /// time pass on a copy first, as `record` does, so the answer is never stale. Changes nothing.
+    public func perceives(_ channel: Sense.Channel, at tick: Int64) -> Bool {
+        let at = max(tick, state.tick, log.last?.tick ?? 0)
+        var probe = state
+        Self.advanceExactly(&probe, to: at, genome: genome, rules: rules)
+        return rules.refusal(of: .sensed(Sense(channel, "probe")), in: probe) == nil
+    }
+
+    /// Whether a sense on `channel` would be taken in at the current state's tick. Cheap, but can
+    /// be stale: if time has passed since `state.tick` it may say false for a channel the creature
+    /// has just grown into. Before recording, prefer `perceives(_:at:)` with the event's tick.
     public func perceives(_ channel: Sense.Channel) -> Bool {
         rules.refusal(of: .sensed(Sense(channel, "probe")), in: state) == nil
     }

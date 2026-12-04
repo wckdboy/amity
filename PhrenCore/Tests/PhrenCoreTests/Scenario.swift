@@ -83,9 +83,7 @@ enum Scenario {
     /// perceive yet (rule version or phase of growth) are not sent.
     static func offer(_ event: Event, at tick: Int64, to life: inout Life) throws {
         if case .sensed(let sense) = event {
-            var probe = life
-            probe.advance(to: tick)
-            guard probe.perceives(sense.channel) else { return }
+            guard life.perceives(sense.channel, at: tick) else { return }
         }
         try life.record(event, at: tick)
     }
