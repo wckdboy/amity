@@ -22,6 +22,7 @@ public enum Rules {
     public static func forVersion(_ version: Int) throws -> any LifeRules.Type {
         switch version {
         case RulesV1.version: return RulesV1.self
+        case RulesV2.version: return RulesV2.self
         default: throw LifeError.unknownRuleVersion(version)
         }
     }

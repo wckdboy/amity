@@ -125,6 +125,8 @@ public struct MemoryItem: Codable, Equatable, Sendable, Identifiable {
         case reunion(awaySeconds: Int64)
         case made(traceID: Int64)
         case scare
+        /// The first time it sensed this kind of thing (rule versions from 2 on).
+        case firstSensed(channel: Sense.Channel, kind: String)
     }
 
     public var id: Int64

@@ -1,0 +1,366 @@
+import Foundation
+import Testing
+@testable import PhrenCore
+
+@Suite("RulesV2: migration")
+struct RulesV2MigrationTests {
+    @Test func migrationIsLoggedAndSwitchesRulesExactlyAtTheEvent() throws {
+        var life = Life.hatch(from: Scenario.dusk, rules: RulesV1.self)
+        try life.record(.sessionEnded, at: 600)
+        var untouched = life
+        untouched.advance(to: 5000)
+
+        let logged = try life.migrate(toRules: 2, at: 5000)
+        #expect(logged == LoggedEvent(tick: 5000, event: .migrated(toRules: 2)))
+        #expect(life.log.last == logged)
+        #expect(life.ruleVersion == 1)
+        #expect(life.effectiveRuleVersion == 2)
+        // Up to the event it lived under V1: nothing changed but the new, empty mind.
+        var withoutMind = life.state
+        withoutMind.mind = nil
+        #expect(withoutMind == untouched.state)
+        #expect(life.state.mind == Mind())
+    }
+
+    @Test func migratedLifeReplaysExactlyAndRoundTripsThroughItsFile() throws {
+        let life = try Scenario.liveMigrated()
+        #expect(try life.verifyReplay())
+        let restored = try CreatureFile.decode(CreatureFile(life).encoded()).life()
+        #expect(restored.effectiveRuleVersion == 2)
+        #expect(restored.state == life.state)
+        #expect(restored.log == life.log)
+    }
+
+    @Test func snapshotsOnEitherSideOfAMigrationRebuildTheSameLife() throws {
+        var life = Life.hatch(from: Scenario.dusk, rules: RulesV1.self)
+        try life.record(.touch(Touch(.stroke)), at: 60)
+        let before = life.snapshot()
+        try life.migrate(toRules: 2, at: 120)
+        let after = life.snapshot()
+        try life.record(.sensed(Sense(.sound, "music", level: 0.5)), at: 200)
+        try life.record(.touch(Touch(.stroke)), at: 230)
+        for snapshot in [before, after] {
+            let rebuilt = try Life(
+                genome: life.genome, moment: life.moment, derivationVersion: life.derivationVersion,
+                ruleVersion: life.ruleVersion, log: life.log, snapshot: snapshot)
+            #expect(rebuilt.state == life.state)
+            #expect(rebuilt.effectiveRuleVersion == 2)
+        }
+    }
+
+    @Test func aSnapshotWhoseMindDoesNotFitTheRulesIsIgnored() throws {
+        var life = Life.hatch(from: Scenario.dusk, rules: RulesV1.self)
+        try life.record(.touch(Touch(.stroke)), at: 60)
+        var bad = life.snapshot()
+        bad.state.mind = Mind()
+        let rebuilt = try Life(
+            genome: life.genome, moment: life.moment, derivationVersion: life.derivationVersion,
+            ruleVersion: life.ruleVersion, log: life.log, snapshot: bad)
+        #expect(rebuilt.state == life.state)
+        #expect(rebuilt.state.mind == nil)
+    }
+
+    @Test func aSecondMigrationToTheSameVersionIsRefused() throws {
+        var life = Life.hatch(from: Scenario.dusk, rules: RulesV1.self)
+        try life.migrate(toRules: 2, at: 10)
+        let count = life.log.count
+        #expect(throws: LifeError.invalidMigration(from: 2, to: 2)) { try life.migrate(toRules: 2, at: 20) }
+        #expect(throws: LifeError.invalidMigration(from: 2, to: 1)) { try life.record(.migrated(toRules: 1), at: 20) }
+        #expect(life.log.count == count)
+    }
+}
+
+@Suite("RulesV2: senses")
+struct RulesV2SenseTests {
+    @Test func rulesV1IgnoresSenses() throws {
+        var plain = Life.hatch(from: Scenario.dusk, rules: RulesV1.self)
+        var sensing = plain
+        for (tick, event) in Scenario.sensedScript(firstMemoryID: 1) {
+            if case .sensed = event {
+                try sensing.record(event, at: tick)
+            } else {
+                try plain.record(event, at: tick)
+                try sensing.record(event, at: tick)
+            }
+        }
+        plain.advance(to: 9 * Scenario.day)
+        sensing.advance(to: 9 * Scenario.day)
+        #expect(sensing.log.count > plain.log.count)
+        #expect(sensing.state == plain.state)
+        #expect(sensing.state.mind == nil)
+    }
+
+    @Test func sensingLifeReplaysExactly() throws {
+        #expect(try Scenario.liveSensing().verifyReplay())
+    }
+
+    @Test func aLoudSuddenSoundStartlesATimidOneMoreThanABoldOne() throws {
+        func startle(boldness: Double) throws -> Double {
+            var life = Life.hatch(from: Scenario.dusk, rules: RulesV2.self)
+            var genome = life.genome
+            genome.temperament.boldness = boldness
+            life = try Life(
+                genome: genome, moment: life.moment, derivationVersion: life.derivationVersion,
+                ruleVersion: 2, log: life.log)
+            try life.record(.sensed(Sense(.sound, "quiet", level: 0.05)), at: 100)
+            let before = life.state.pressures.unease
+            try life.record(.sensed(Sense(.sound, "dog", level: 0.95)), at: 101)
+            return life.state.pressures.unease - before
+        }
+        let timid = try startle(boldness: 0.1)
+        let bold = try startle(boldness: 0.9)
+        #expect(timid > 0.1)
+        #expect(timid > 2 * bold)
+    }
+
+    @Test func aFallIsAScareButNeverATreatment() throws {
+        var life = Life.hatch(from: Scenario.dusk, rules: RulesV2.self)
+        for i in 0..<5 { try life.record(.touch(Touch(.stroke, strength: 0.8)), at: Int64(60 + i * 20)) }
+        life.advance(to: 300)
+        let trust = life.state.bond.trust
+        let familiarity = life.state.bond.familiarity
+        let unease = life.state.pressures.unease
+        try life.record(.sensed(Sense(.handling, "dropped", level: 1)), at: 300)
+        #expect(life.state.pressures.unease > unease + 0.1)
+        #expect(life.state.bond.trust == trust)
+        #expect(life.state.bond.familiarity == familiarity)
+        #expect(life.state.bond.roughness < 0.5)
+        #expect(life.state.memories.contains { $0.kind == .scare })
+    }
+
+    @Test func newKindsAreRememberedAsFirstsOnce() throws {
+        var life = Life.hatch(from: Scenario.dusk, rules: RulesV2.self)
+        try life.record(.sensed(Sense(.weather, "rain", level: 0.4)), at: 100)
+        try life.record(.sensed(Sense(.weather, "rain", level: 0.6)), at: 4000)
+        try life.record(.sensed(Sense(.place, "new", level: 1)), at: 5000)
+        let firsts = life.state.memories.filter {
+            if case .firstSensed = $0.kind { return true } else { return false }
+        }
+        #expect(firsts.map(\.kind) == [
+            .firstSensed(channel: .weather, kind: "rain"), .firstSensed(channel: .place, kind: "new"),
+        ])
+        #expect(firsts.allSatisfy { $0.pinned && $0.salience > 0.3 })
+        // A new place moves it more than rain does, so it matters more.
+        #expect(firsts[1].salience > firsts[0].salience)
+    }
+
+    @Test func beingInAPocketQuietsIt() throws {
+        var open = Life.hatch(from: Scenario.dusk, rules: RulesV2.self)
+        try open.record(.sessionEnded, at: 30)
+        var pocket = open
+        try pocket.record(.sensed(Sense(.proximity, "near")), at: 60)
+        open.advance(to: 3 * Scenario.hour)
+        pocket.advance(to: 3 * Scenario.hour)
+        #expect(pocket.state.pressures.arousal < open.state.pressures.arousal)
+    }
+
+    @Test func thePerceptTableStaysBoundedAndEvictsDeterministically() throws {
+        var a = Life.hatch(from: Scenario.dusk, rules: RulesV2.self)
+        for i in 0..<100 {
+            try a.record(.sensed(Sense(.sound, "class\(i % 50)", level: 0.3)), at: Int64(100 + i * 10))
+        }
+        let mind = try #require(a.state.mind)
+        #expect(mind.percepts.count == RulesV2.perceptCapacity)
+        #expect(mind.noticed.count <= RulesV2.noticedCapacity)
+        #expect(mind.current.count == 1)
+        #expect(try a.verifyReplay())
+    }
+}
+
+@Suite("RulesV2: learning")
+struct RulesV2LearningTests {
+    /// Exposure to the same loud sound, a few minutes apart.
+    @Test func repeatedStimuliGetWeakerResponsesAndSensitivityRecovers() throws {
+        var life = Life.hatch(from: Scenario.dusk, rules: RulesV2.self)
+        var jumps: [Double] = []
+        var tick: Int64 = 100
+        func expose() throws {
+            try life.record(.sensed(Sense(.sound, "quiet", level: 0.05)), at: tick)
+            let before = life.state.pressures.arousal
+            try life.record(.sensed(Sense(.sound, "traffic", level: 0.9)), at: tick + 1)
+            jumps.append(life.state.pressures.arousal - before)
+            tick += 300
+        }
+        for _ in 0..<6 { try expose() }
+        #expect(jumps[5] < 0.6 * jumps[0], "\(jumps)")
+        let familiar = try #require(life.state.mind?.percept(.sound, "traffic")?.familiarity)
+        #expect(familiar > 0.6)
+        tick += 3 * Scenario.day
+        life.advance(to: tick)
+        let recovered = try #require(life.state.mind?.percept(.sound, "traffic")?.familiarity)
+        #expect(recovered < 0.25 * familiar)
+        try expose()
+        #expect(jumps[6] > jumps[5])
+    }
+
+    /// It learns to love the music you play while stroking it, and to dread one heard while shaken.
+    @Test func aSenseTakesOnTheFeelingOfHowItWasTreated() throws {
+        var loved = Life.hatch(from: Scenario.dusk, rules: RulesV2.self)
+        try loved.record(.sensed(Sense(.sound, "music", level: 0.5)), at: 60)
+        for i in 0..<8 { try loved.record(.touch(Touch(.stroke, strength: 0.8)), at: Int64(90 + i * 20)) }
+        let liking = try #require(loved.state.mind?.percept(.sound, "music")?.liking)
+        #expect(liking > 0.3)
+
+        var dreaded = Life.hatch(from: Scenario.dusk, rules: RulesV2.self)
+        try dreaded.record(.sensed(Sense(.sound, "music", level: 0.5)), at: 60)
+        try dreaded.record(.touch(Touch(.shake, strength: 1)), at: 90)
+        let dread = try #require(dreaded.state.mind?.percept(.sound, "music")?.liking)
+        #expect(dread < -0.1)
+
+        // Later, heard alone, the loved music lifts it and the dreaded one unsettles it.
+        var naive = Life.hatch(from: Scenario.dusk, rules: RulesV2.self)
+        try naive.record(.sensed(Sense(.sound, "music", level: 0.5)), at: 60)
+        func response(_ life: Life) throws -> (valence: Double, unease: Double) {
+            var life = life
+            life.advance(to: 2 * Scenario.day)
+            try life.record(.sensed(Sense(.sound, "quiet", level: 0.05)), at: 2 * Scenario.day)
+            let p = life.state.pressures
+            try life.record(.sensed(Sense(.sound, "music", level: 0.5)), at: 2 * Scenario.day + 10)
+            return (life.state.pressures.valence - p.valence, life.state.pressures.unease - p.unease)
+        }
+        let l = try response(loved)
+        let d = try response(dreaded)
+        let n = try response(naive)
+        #expect(l.valence > n.valence)
+        #expect(d.unease > n.unease)
+    }
+
+    @Test func aTasteCanFlip() throws {
+        var life = Life.hatch(from: Scenario.dusk, rules: RulesV2.self)
+        try life.record(.sensed(Sense(.sound, "music", level: 0.5)), at: 60)
+        for i in 0..<8 { try life.record(.touch(Touch(.stroke, strength: 0.8)), at: Int64(90 + i * 20)) }
+        #expect((life.state.mind?.percept(.sound, "music")?.liking ?? 0) > 0)
+        for i in 0..<6 {
+            let t = Int64(2000 + i * 400)
+            try life.record(.sensed(Sense(.sound, "music", level: 0.5)), at: t)
+            try life.record(.touch(Touch(.shake, strength: 1)), at: t + 5)
+        }
+        #expect((life.state.mind?.percept(.sound, "music")?.liking ?? 0) < 0)
+    }
+}
+
+@Suite("RulesV2: anticipation")
+struct RulesV2AnticipationTests {
+    /// Local time of `Scenario.dusk` at birth is 17:40; a visit at 19:00 local each day.
+    static func visitedDailyAt7pm(days: Int) throws -> (Life, Int64) {
+        var life = Life.hatch(from: Scenario.dusk, rules: RulesV2.self)
+        try life.record(.sessionEnded, at: 60)
+        let birthLocal = life.state.localSecondOfDay
+        let firstVisit = 19 * Scenario.hour - birthLocal
+        for d in 0..<days {
+            let t = firstVisit + Int64(d) * Scenario.day
+            try life.record(.sessionBegan, at: t)
+            try life.record(.sessionEnded, at: t + 1200)
+        }
+        return (life, firstVisit + Int64(days) * Scenario.day)
+    }
+
+    @Test func itComesToExpectYouAroundYourUsualTime() throws {
+        let (life, nextVisit) = try Self.visitedDailyAt7pm(days: 6)
+        var waiting = life
+        waiting.advance(to: nextVisit - 15 * 60)
+        var morning = life
+        morning.advance(to: nextVisit - 12 * Scenario.hour)
+        #expect(RulesV2.anticipation(waiting.state) > 0.6)
+        #expect(RulesV2.anticipation(morning.state) == 0)
+
+        // Near the time, it spends some of it watching the glass.
+        var watched = 0
+        var t = nextVisit - 50 * 60
+        while t < nextVisit {
+            waiting.advance(to: t)
+            if waiting.state.activity == .watch { watched += 1 }
+            t += 30
+        }
+        var early = life
+        var watchedEarly = 0
+        t = nextVisit - 6 * Scenario.hour
+        while t < nextVisit - 5 * Scenario.hour - 10 * 60 {
+            early.advance(to: t)
+            if early.state.activity == .watch { watchedEarly += 1 }
+            t += 30
+        }
+        #expect(watched > 0)
+        #expect(watchedEarly == 0)
+    }
+
+    @Test func notComingNeverCostsAnything() throws {
+        let (life, nextVisit) = try Self.visitedDailyAt7pm(days: 6)
+        let trust = life.state.bond.trust
+        var skipped = life
+        skipped.advance(to: nextVisit + 2 * Scenario.day)
+        #expect(skipped.state.bond.trust == trust)
+        try skipped.record(.sessionBegan, at: nextVisit + 2 * Scenario.day)
+        #expect(skipped.state.bond.trust == trust)
+    }
+}
+
+@Suite("RulesV2: principles")
+struct RulesV2PrincipleTests {
+    /// Absence never lowers trust, even with the world going on while you are gone.
+    @Test(arguments: [Int64(3600), Int64(2 * 86_400), Int64(30 * 86_400)])
+    func absenceWithSensesNeverLowersTrust(away: Int64) throws {
+        var life = Life.hatch(from: Scenario.dusk, rules: RulesV2.self)
+        for i in 0..<10 { try life.record(.touch(Touch(.stroke, strength: 0.8)), at: Int64(60 + i * 30)) }
+        try life.record(.sessionEnded, at: 1000)
+        let trust = life.state.bond.trust
+        let senses: [Sense] = [
+            Sense(.weather, "storm", level: 0.5), Sense(.handling, "dropped", level: 1),
+            Sense(.sound, "dog", level: 1), Sense(.place, "new", level: 1), Sense(.proximity, "near"),
+            Sense(.light, "dark", level: 0), Sense(.activity, "travelled", level: 1),
+            Sense(.motion, "vehicle", level: 1),
+        ]
+        for (i, sense) in senses.enumerated() {
+            try life.record(.sensed(sense), at: 1000 + away * Int64(i + 1) / Int64(senses.count + 1))
+            #expect(life.state.bond.trust == trust)
+        }
+        try life.record(.sessionBegan, at: 1000 + away)
+        #expect(life.state.bond.trust == trust)
+    }
+
+    @Test(arguments: [1, 2])
+    func roughHandlingLowersTrustAndPatienceRepairsIt(version: Int) throws {
+        var life = Life.hatch(from: Scenario.dusk, rules: try Rules.forVersion(version))
+        for i in 0..<10 { try life.record(.touch(Touch(.stroke, strength: 0.8)), at: Int64(60 + i * 30)) }
+        let before = life.state.bond.trust
+        try life.record(.touch(Touch(.shake, strength: 1)), at: 600)
+        let after = life.state.bond.trust
+        #expect(after < before)
+        for i in 0..<40 { try life.record(.touch(Touch(.stroke, strength: 0.8)), at: Int64(1500 + i * 30)) }
+        #expect(life.state.bond.trust > after)
+    }
+}
+
+@Suite("RulesV2: aliveness")
+struct RulesV2AlivenessTests {
+    static func day(_ moment: Moment, _ rules: any LifeRules.Type, alone: Bool) throws -> Aliveness.Report {
+        var life = Life.hatch(from: moment, rules: rules)
+        if alone { try life.record(.sessionEnded, at: 60) }
+        return Aliveness.observe(life, for: Scenario.day)
+    }
+
+    /// Measured at this commit (repetition, V1 -> V2): dusk alone 0.63 -> 0.46, dusk present
+    /// 0.73 -> 0.54, quiet room alone 0.69 -> 0.33, quiet room present 0.66 -> 0.54.
+    @Test(arguments: [(Scenario.dusk, true), (Scenario.dusk, false), (Scenario.quietRoom, true), (Scenario.quietRoom, false)])
+    func lessRepetitiveThanRulesV1AndStillCoherent(moment: Moment, alone: Bool) throws {
+        let v1 = try Self.day(moment, RulesV1.self, alone: alone)
+        let v2 = try Self.day(moment, RulesV2.self, alone: alone)
+        #expect(v2.repetition < v1.repetition - 0.05, "v1 \(v1) v2 \(v2)")
+        // Lower is better, to a point: a creature that never repeats has no habits.
+        #expect(v2.repetition > 0.2, "\(v2)")
+        #expect(v2.distinctActivities >= (alone ? 5 : 7), "\(v2)")
+        #expect(v2.largestStep < 0.05, "\(v2)")
+        #expect(Double(v2.flickers) <= 0.1 * Double(v2.episodes), "\(v2)")
+        if alone {
+            let traces = v2.tracesPerDayAlone ?? 0
+            #expect(traces >= 2 && traces <= 20, "\(v2)")
+        }
+    }
+
+    @Test func aSensedLifeStaysSmooth() throws {
+        let life = try Scenario.liveSensing(end: 2 * Scenario.day)
+        let report = Aliveness.observe(life, for: Scenario.day)
+        #expect(report.largestStep < 0.05, "\(report)")
+        #expect(Double(report.flickers) <= 0.1 * Double(report.episodes), "\(report)")
+    }
+}

@@ -50,9 +50,67 @@ enum Scenario {
         ]
     }
 
-    /// The scripted life, recorded live and advanced to `end`.
-    static func live(_ moment: Moment = dusk, end: Int64 = 9 * day) throws -> Life {
-        var life = Life.hatch(from: moment)
+    /// A sensed world laid over `script`: the room, a face, music while it is stroked, a loud
+    /// sound, a walk, rain, a new place, a fall, a pocket, charging at night, a storm while alone,
+    /// and what the person did while away.
+    static func sensedScript(firstMemoryID: Int64) -> [(Int64, Event)] {
+        let senses: [(Int64, Event)] = [
+            (10, .sensed(Sense(.light, "room", level: 0.55))),
+            (20, .sensed(Sense(.presence, "face", level: 0.8))),
+            (80, .sensed(Sense(.sound, "music", level: 0.4))),
+            (300, .sensed(Sense(.sound, "dog", level: 0.9))),
+            (310, .sensed(Sense(.sound, "quiet", level: 0.05))),
+            (1000, .sensed(Sense(.motion, "walking", level: 0.5))),
+            (1100, .sensed(Sense(.weather, "rain", level: 0.4))),
+            (1200, .sensed(Sense(.place, "new", level: 0.9))),
+            (1500, .sensed(Sense(.handling, "dropped", level: 0.8))),
+            (1700, .sensed(Sense(.proximity, "near"))),
+            (4 * hour, .sensed(Sense(.weather, "storm", level: 0.5))),
+            (8 * hour + 5, .sensed(Sense(.activity, "walked", level: 0.4))),
+            (8 * hour + 20, .sensed(Sense(.handling, "rocked", level: 0.6))),
+            (8 * hour + 30, .sensed(Sense(.light, "dark", level: 0.02))),
+            (8 * hour + 40, .sensed(Sense(.power, "charging", level: 0.3))),
+            (2 * day + 280, .sensed(Sense(.sound, "music", level: 0.5))),
+            (2 * day + 290, .sensed(Sense(.sound, "laughter", level: 0.5))),
+            (8 * day + 1300, .sensed(Sense(.place, "home", level: 0.1))),
+        ]
+        return (script(firstMemoryID: firstMemoryID) + senses).enumerated()
+            .sorted { $0.element.0 != $1.element.0 ? $0.element.0 < $1.element.0 : $0.offset < $1.offset }
+            .map(\.element)
+    }
+
+    /// The scripted life with senses, born under RulesV2.
+    static func liveSensing(_ moment: Moment = dusk, end: Int64 = 9 * day) throws -> Life {
+        var life = Life.hatch(from: moment, rules: RulesV2.self)
+        let first = life.state.memories[0].id
+        for (tick, event) in sensedScript(firstMemoryID: first) {
+            try life.record(event, at: tick)
+        }
+        life.advance(to: end)
+        return life
+    }
+
+    /// The RulesV1 scripted life up to day 3, then migrated to RulesV2 and living on with senses.
+    static func liveMigrated(end: Int64 = 9 * day) throws -> Life {
+        var life = Life.hatch(from: dusk, rules: RulesV1.self)
+        let first = life.state.memories[0].id
+        let migrationTick = 3 * day
+        for (tick, event) in sensedScript(firstMemoryID: first) {
+            if tick >= migrationTick && life.effectiveRuleVersion == 1 {
+                try life.migrate(toRules: 2, at: migrationTick)
+            }
+            try life.record(event, at: tick)
+        }
+        life.advance(to: end)
+        return life
+    }
+
+    /// The scripted life, recorded live and advanced to `end`. Lives under RulesV1 unless told
+    /// otherwise: the RulesV1 golden test pins this life.
+    static func live(
+        _ moment: Moment = dusk, end: Int64 = 9 * day, rules: any LifeRules.Type = RulesV1.self
+    ) throws -> Life {
+        var life = Life.hatch(from: moment, rules: rules)
         let first = life.state.memories[0].id
         for (tick, event) in script(firstMemoryID: first) {
             try life.record(event, at: tick)
