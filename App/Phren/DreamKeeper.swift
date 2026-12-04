@@ -147,8 +147,9 @@ enum Imagination {
             let session = LanguageModelSession(model: .default, instructions: instructions)
             let response = try await session.respond(
                 to: prompt(c), generating: DreamDraft.self,
-                options: GenerationOptions(samplingMode: .random(probabilityThreshold: 0.9), temperature: 1.0,
-                                           maximumResponseTokens: 160))
+                // Temperature only: the sampling argument is named differently across SDKs
+                // (`sampling:` on CI's iOS 26 SDK, `samplingMode:` on iOS 27); default sampling is random.
+                options: GenerationOptions(temperature: 1.0, maximumResponseTokens: 160))
             let d = response.content
             return DreamProposal(
                 memoryRefs: d.memoryIDs.map(Int64.init), tone: Double(d.tone) / 10, glyph: d.glyph,
