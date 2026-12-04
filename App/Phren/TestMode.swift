@@ -90,6 +90,8 @@ enum TestMode {
 final class TestProbe {
     static let shared = TestProbe()
     private(set) var text = ""
+    /// Short taps beside the body that the touch reader saw (test diagnostics).
+    @ObservationIgnored var backgroundTaps = 0
 
     func set(_ fields: [(String, String)]) {
         let joined = fields.map { "\($0.0)=\($0.1)" }.joined(separator: ";")

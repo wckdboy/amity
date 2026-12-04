@@ -44,7 +44,6 @@ final class Store {
         try? FileManager.default.createDirectory(
             at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         load()
-        if TestMode.wantsHatch && canHatch { hatch(from: TestMode.fixedMoment()) }
     }
 
     var canHatch: Bool { loaded && life == nil && recoveryProblem == nil }
@@ -58,7 +57,10 @@ final class Store {
 
     func phaseChanged(_ phase: ScenePhase) {
         switch phase {
-        case .active: begin()
+        case .active:
+            // Test mode hatches once the scene is in front, as a hatch from the screen would.
+            if TestMode.wantsHatch && canHatch { hatch(from: TestMode.fixedMoment()) }
+            begin()
         case .background: end()
         default: break
         }

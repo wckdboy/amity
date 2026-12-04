@@ -110,6 +110,7 @@ final class TouchReader {
         }
         guard startedOnBody else {
             if travelled < 12 && duration < 0.3 {
+                if TestMode.isOn { TestProbe.shared.backgroundTaps += 1 }
                 // Two quick taps beside it: approval for whatever it just did.
                 if Date().timeIntervalSince(lastBackgroundTap) < 0.4 {
                     onPraise()

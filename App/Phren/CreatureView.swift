@@ -160,6 +160,7 @@ struct CreatureView: UIViewRepresentable {
                 ("p95", String(format: "%.2f", f.p95)), ("p99", String(format: "%.2f", f.p99)),
                 ("dropped", "\(f.dropped)"), ("gpu50", String(format: "%.2f", gpu.median)),
                 ("gpu95", String(format: "%.2f", gpu.p95)), ("thermal", thermal),
+                ("bgtaps", "\(TestProbe.shared.backgroundTaps)"),
             ]
             TestProbe.shared.set(probeCounts.fields + perf)
             if now.timeIntervalSince(perfLoggedAt) >= 15 {
