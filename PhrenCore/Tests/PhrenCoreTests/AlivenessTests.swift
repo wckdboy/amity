@@ -33,18 +33,20 @@ struct AlivenessTests {
         // Lower is better, to a point: a creature that never repeats has no habits.
         #expect(report.repetition < 0.8, "\(report)")
         // Coherence: inner states change smoothly, and activities rarely twitch.
-        #expect(report.largestStep < 0.2, "\(report)")
+        #expect(report.largestStep < 0.05, "\(report)")
         #expect(Double(report.flickers) <= 0.1 * Double(report.episodes), "\(report)")
         // Life while away: not zero, not a flood.
         let traces = report.tracesPerDayAlone ?? 0
-        #expect(traces >= 1 && traces <= 40, "\(report)")
+        #expect(traces >= 2 && traces <= 20, "\(report)")
     }
 
     @Test func similarOriginsDriftApartUnderTheSameEvents() throws {
         var nudged = Scenario.dusk
         nudged.palette[0].hue += 0.01
+        let atBirth = Aliveness.divergence(
+            Life.hatch(from: Scenario.dusk).state, Life.hatch(from: nudged).state)
         let a = try Scenario.live(Scenario.dusk)
         let b = try Scenario.live(nudged)
-        #expect(Aliveness.divergence(a.state, b.state) > 0, "near-twins ended up identical")
+        #expect(Aliveness.divergence(a.state, b.state) > atBirth, "near-twins did not drift apart")
     }
 }

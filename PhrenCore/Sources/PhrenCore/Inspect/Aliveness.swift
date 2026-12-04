@@ -39,6 +39,8 @@ public enum Aliveness {
 
         while life.state.tick < end {
             let before = life.state
+            // Mirrors `Life.advance`: hour steps while hibernating on an hour boundary, otherwise
+            // seconds. Keep in step with it, or `largestStep` silently measures something else.
             let step: Int64 =
                 before.hibernating && before.tick % Rules.hibernationStep == 0
                     && end - before.tick >= Rules.hibernationStep
@@ -75,11 +77,12 @@ public enum Aliveness {
     /// How far apart two creatures are in who they have become: habits, bond and inner weather.
     /// Zero for identical states; roughly one for very different ones.
     public static func divergence(_ a: CreatureState, _ b: CreatureState) -> Double {
+        precondition(a.habits.count == b.habits.count, "states from different rule versions")
         var parts: [Double] = []
         for (x, y) in zip(a.habits, b.habits) { parts.append(x - y) }
         parts.append(a.bond.trust - b.bond.trust)
         parts.append(a.bond.familiarity - b.bond.familiarity)
-        parts.append(contentsOf: values(a.pressures).enumerated().map { $1 - values(b.pressures)[$0] })
+        for (x, y) in zip(values(a.pressures), values(b.pressures)) { parts.append(x - y) }
         let sumSquares = parts.reduce(0) { $0 + $1 * $1 }
         return (sumSquares / Double(parts.count)).squareRoot()
     }
