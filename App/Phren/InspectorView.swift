@@ -5,6 +5,8 @@ import SwiftUI
 struct InspectorView: View {
     @Environment(Store.self) private var store
     @State private var replay: String?
+    @State private var forecast: Aliveness.Report?
+    @State private var forecasting = false
 
     var body: some View {
         NavigationStack {
@@ -51,6 +53,23 @@ struct InspectorView: View {
                             row("\(m.kind)", String(format: "%.2f%@", m.salience, m.pinned ? " pinned" : ""))
                         }
                     }
+                    Section("Aliveness: a day alone, from now") {
+                        if let f = forecast {
+                            row("Activities", "\(f.distinctActivities) kinds, \(f.episodes) episodes")
+                            row("Repetition", String(format: "%.2f", f.repetition))
+                            row("Flickers", "\(f.flickers)")
+                            row("Largest step", String(format: "%.3f", f.largestStep))
+                            row("Traces made", f.tracesPerDayAlone.map { String(format: "%.0f", $0) } ?? "–")
+                        }
+                        Button(forecasting ? "Living it on a copy…" : "Forecast") {
+                            forecasting = true
+                            Task {
+                                forecast = await Self.forecastDayAlone(life)
+                                forecasting = false
+                            }
+                        }
+                        .disabled(forecasting)
+                    }
                     Section("Identity") {
                         row("Rules", "v\(life.ruleVersion)")
                         row("Genome derivation", "v\(life.derivationVersion)")
@@ -75,6 +94,15 @@ struct InspectorView: View {
             }
         }
         .onAppear { store.save() }
+    }
+
+    /// Lives one day alone on a copy. The copy is thrown away; nothing reaches the real creature.
+    nonisolated private static func forecastDayAlone(_ life: Life) async -> Aliveness.Report {
+        await Task.detached(priority: .userInitiated) {
+            var copy = life
+            if copy.state.userPresent { _ = try? copy.record(.sessionEnded, at: copy.state.tick) }
+            return Aliveness.observe(copy, for: 86_400)
+        }.value
     }
 
     private func row(_ label: String, _ value: String) -> some View {
