@@ -1,0 +1,668 @@
+import Foundation
+import Metal
+import PhrenCore
+import simd
+#if canImport(MetalFX)
+import MetalFX
+#endif
+
+/// The 3D renderer, shared by the app (an `MTKView`) and the offscreen harness in `App/Snapshot`.
+/// It reads the creature (`Life`) and its body (`BodyModel`) and never writes either.
+///
+/// Per frame, in one command buffer:
+/// 1. scene: water, god rays and seabed (fullscreen), traces, marine snow, tentacles and oral arms,
+///    and the bell's back faces, into an HDR target with depth;
+/// 2. jelly: that scene copied into a 4x MSAA target, the bell's front faces and the planula
+///    refracting it, cilia, and sparks; resolved to HDR;
+/// 3. bloom: five dual-filter downsamples and upsamples;
+/// 4. composite: depth of field, bloom, exposure, ACES, vignette, into LDR at render scale;
+/// 5. MetalFX spatial upscale to output size (bilinear fallback), then present with film grain.
+@MainActor
+final class Renderer {
+    let device: MTLDevice
+    private let queue: MTLCommandQueue
+    let outputFormat: MTLPixelFormat
+    /// Fraction of the output resolution the scene is rendered at before upscaling.
+    var renderScale: Float = 0.67
+
+    private let hdrFormat = MTLPixelFormat.rgba16Float
+    private let ldrFormat = MTLPixelFormat.rgba8Unorm
+    private let depthFormat = MTLPixelFormat.depth32Float
+    private let msaa = 4
+
+    private var background, objects, snow, ribbons, bellBack: MTLRenderPipelineState
+    private var copy, bellFront, planula, cilia, sparks: MTLRenderPipelineState
+    private var down, up, composite, present: MTLRenderPipelineState
+    private let alwaysWrite, lessWrite, lessRead, noDepth: MTLDepthStencilState
+
+    private let bellVertices, bellIndices, sphereVertices, sphereIndices, torusVertices, torusIndices: MTLBuffer
+    private let bellIndexCount, sphereIndexCount, torusIndexCount: Int
+
+    // Triple-buffered per-frame data, written by the CPU while the GPU reads the previous frames.
+    private static let inFlight = 3
+    private let frameSemaphore = DispatchSemaphore(value: Renderer.inFlight)
+    private var frameIndex = 0
+    private var ribbonBuffers: [MTLBuffer] = []
+    private var sparkBuffers: [MTLBuffer] = []
+    private var objectBuffers: [MTLBuffer] = []
+    private static let maxRibbonVertices = 12288
+    private static let maxSparks = 1024
+    private static let maxObjects = 256
+
+    private struct Targets {
+        var width = 0, height = 0, outWidth = 0, outHeight = 0
+        var scale: Float = 0
+        var scene: MTLTexture?, depth: MTLTexture?, msaaColor: MTLTexture?, msaaDepth: MTLTexture?
+        var jelly: MTLTexture?, ldr: MTLTexture?, upscaled: MTLTexture?
+        var down: [MTLTexture] = [], up: [MTLTexture] = []
+    }
+    private var targets = Targets()
+    #if canImport(MetalFX)
+    private var scaler: (any MTLFXSpatialScaler)?
+    #endif
+    private(set) var usesMetalFX = false
+
+    /// GPU time of the last completed frame, in milliseconds.
+    let timing = GPUTiming()
+
+    // Per-frame scratch, reused so a frame allocates nothing.
+    private var ribbonDraws: [(start: Int, count: Int)] = []
+    private var smooth: [SIMD3<Float>] = []
+
+    init(device: MTLDevice, library: MTLLibrary, outputFormat: MTLPixelFormat) throws {
+        self.device = device
+        guard let q = device.makeCommandQueue() else { throw RendererError.setup("command queue") }
+        queue = q
+        self.outputFormat = outputFormat
+
+        func pipeline(_ v: String, _ f: String, format: MTLPixelFormat, depth: Bool, samples: Int = 1,
+                      blend: Blend = .none, label: String) throws -> MTLRenderPipelineState {
+            let d = MTLRenderPipelineDescriptor()
+            d.label = label
+            d.vertexFunction = library.makeFunction(name: v)
+            d.fragmentFunction = library.makeFunction(name: f)
+            guard d.vertexFunction != nil, d.fragmentFunction != nil else { throw RendererError.setup("\(v)/\(f)") }
+            d.colorAttachments[0].pixelFormat = format
+            d.rasterSampleCount = samples
+            if depth { d.depthAttachmentPixelFormat = .depth32Float }
+            let c = d.colorAttachments[0]!
+            switch blend {
+            case .none: break
+            case .additive:
+                c.isBlendingEnabled = true
+                c.sourceRGBBlendFactor = .one; c.destinationRGBBlendFactor = .one
+                c.sourceAlphaBlendFactor = .zero; c.destinationAlphaBlendFactor = .one
+            case .over:
+                c.isBlendingEnabled = true
+                c.sourceRGBBlendFactor = .one; c.destinationRGBBlendFactor = .oneMinusSourceAlpha
+                c.sourceAlphaBlendFactor = .one; c.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            }
+            return try device.makeRenderPipelineState(descriptor: d)
+        }
+        let hdr = MTLPixelFormat.rgba16Float
+        background = try pipeline("fullscreenVertex", "backgroundFragment", format: hdr, depth: true, label: "water")
+        objects = try pipeline("objectVertex", "objectFragment", format: hdr, depth: true, label: "traces")
+        snow = try pipeline("snowVertex", "particleFragment", format: hdr, depth: true, blend: .additive, label: "snow")
+        ribbons = try pipeline("ribbonVertex", "ribbonFragment", format: hdr, depth: true, blend: .over, label: "ribbons")
+        bellBack = try pipeline("bellVertex", "bellBackFragment", format: hdr, depth: true, blend: .over, label: "bell back")
+        copy = try pipeline("fullscreenVertex", "copyFragment", format: hdr, depth: true, samples: 4, label: "copy")
+        bellFront = try pipeline("bellVertex", "bellFrontFragment", format: hdr, depth: true, samples: 4, blend: .over, label: "bell front")
+        planula = try pipeline("planulaVertex", "planulaFragment", format: hdr, depth: true, samples: 4, blend: .over, label: "planula")
+        cilia = try pipeline("ciliumVertex", "ciliumFragment", format: hdr, depth: true, samples: 4, blend: .additive, label: "cilia")
+        sparks = try pipeline("sparkVertex", "particleFragment", format: hdr, depth: true, samples: 4, blend: .additive, label: "sparks")
+        down = try pipeline("fullscreenVertex", "downsampleFragment", format: hdr, depth: false, label: "bloom down")
+        up = try pipeline("fullscreenVertex", "upsampleFragment", format: hdr, depth: false, label: "bloom up")
+        composite = try pipeline("fullscreenVertex", "compositeFragment", format: .rgba8Unorm, depth: false, label: "composite")
+        present = try pipeline("fullscreenVertex", "presentFragment", format: outputFormat, depth: false, label: "present")
+
+        func depthState(_ compare: MTLCompareFunction, write: Bool) throws -> MTLDepthStencilState {
+            let d = MTLDepthStencilDescriptor()
+            d.depthCompareFunction = compare
+            d.isDepthWriteEnabled = write
+            guard let s = device.makeDepthStencilState(descriptor: d) else { throw RendererError.setup("depth") }
+            return s
+        }
+        alwaysWrite = try depthState(.always, write: true)
+        lessWrite = try depthState(.less, write: true)
+        lessRead = try depthState(.less, write: false)
+        noDepth = try depthState(.always, write: false)
+
+        func buffer<T>(_ a: [T]) throws -> MTLBuffer {
+            guard let b = a.withUnsafeBytes({ device.makeBuffer(bytes: $0.baseAddress!, length: max($0.count, 16)) }) else {
+                throw RendererError.setup("buffer")
+            }
+            return b
+        }
+        let bell = Meshes.bell(segments: 320)
+        bellVertices = try buffer(bell.vertices); bellIndices = try buffer(bell.indices); bellIndexCount = bell.indices.count
+        let sphere = Meshes.sphere()
+        sphereVertices = try buffer(sphere.vertices); sphereIndices = try buffer(sphere.indices); sphereIndexCount = sphere.indices.count
+        let torus = Meshes.torus()
+        torusVertices = try buffer(torus.vertices); torusIndices = try buffer(torus.indices); torusIndexCount = torus.indices.count
+
+        for _ in 0..<Self.inFlight {
+            guard let r = device.makeBuffer(length: MemoryLayout<RibbonVertex>.stride * Self.maxRibbonVertices, options: .storageModeShared),
+                  let s = device.makeBuffer(length: MemoryLayout<SparkInstance>.stride * Self.maxSparks, options: .storageModeShared),
+                  let o = device.makeBuffer(length: MemoryLayout<ObjectInstance>.stride * Self.maxObjects, options: .storageModeShared)
+            else { throw RendererError.setup("frame buffers") }
+            ribbonBuffers.append(r); sparkBuffers.append(s); objectBuffers.append(o)
+        }
+        ribbonDraws.reserveCapacity(64)
+        smooth.reserveCapacity(256)
+    }
+
+    private enum Blend { case none, additive, over }
+
+    func makeCommandBuffer() -> MTLCommandBuffer? { queue.makeCommandBuffer() }
+
+    // MARK: Frame
+
+    /// Encodes one frame into `commandBuffer`, ending in `output` (a drawable or offscreen texture).
+    /// Waits if three frames are already in flight.
+    func encode(_ commandBuffer: MTLCommandBuffer, life: Life, body: BodyModel, output: MTLTexture) {
+        frameSemaphore.wait()
+        let sem = frameSemaphore
+        let timing = self.timing
+        commandBuffer.addCompletedHandler { cb in
+            timing.record(cb.gpuEndTime - cb.gpuStartTime)
+            sem.signal()
+        }
+        frameIndex = (frameIndex + 1) % Self.inFlight
+        ensureTargets(outWidth: output.width, outHeight: output.height)
+        guard let scene = targets.scene, let depth = targets.depth, let msaaColor = targets.msaaColor,
+              let msaaDepth = targets.msaaDepth, let jelly = targets.jelly, let ldr = targets.ldr else { return }
+
+        var U = uniforms(life: life, body: body)
+        let ribbonCount = fillRibbons(body: body, buffer: ribbonBuffers[frameIndex])
+        let sparkCount = fillSparks(life: life, body: body, buffer: sparkBuffers[frameIndex])
+        let objectCount = fillObjects(life: life, buffer: objectBuffers[frameIndex])
+        let uSize = MemoryLayout<FrameUniforms>.stride
+        let planulaWeight = Float(body.stage.planula)
+
+        // 1. Scene.
+        let p1 = MTLRenderPassDescriptor()
+        p1.colorAttachments[0].texture = scene
+        p1.colorAttachments[0].loadAction = .clear
+        p1.colorAttachments[0].storeAction = .store
+        p1.depthAttachment.texture = depth
+        p1.depthAttachment.loadAction = .clear
+        p1.depthAttachment.clearDepth = 1
+        p1.depthAttachment.storeAction = .store
+        if let e = commandBuffer.makeRenderCommandEncoder(descriptor: p1) {
+            e.label = "scene"
+            e.setRenderPipelineState(background)
+            e.setDepthStencilState(alwaysWrite)
+            e.setFragmentBytes(&U, length: uSize, index: 0)
+            e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+
+            if objectCount.beads + objectCount.rings > 0 {
+                e.setRenderPipelineState(objects)
+                e.setDepthStencilState(lessWrite)
+                e.setVertexBuffer(objectBuffers[frameIndex], offset: 0, index: 1)
+                e.setVertexBytes(&U, length: uSize, index: 2)
+                if objectCount.beads > 0 {
+                    e.setVertexBuffer(sphereVertices, offset: 0, index: 0)
+                    e.drawIndexedPrimitives(type: .triangle, indexCount: sphereIndexCount, indexType: .uint32,
+                                            indexBuffer: sphereIndices, indexBufferOffset: 0, instanceCount: objectCount.beads)
+                }
+                if objectCount.rings > 0 {
+                    e.setVertexBuffer(torusVertices, offset: 0, index: 0)
+                    e.setVertexBufferOffset(MemoryLayout<ObjectInstance>.stride * objectCount.beads, index: 1)
+                    e.drawIndexedPrimitives(type: .triangle, indexCount: torusIndexCount, indexType: .uint32,
+                                            indexBuffer: torusIndices, indexBufferOffset: 0, instanceCount: objectCount.rings)
+                }
+            }
+
+            e.setRenderPipelineState(snow)
+            e.setDepthStencilState(lessRead)
+            e.setVertexBytes(&U, length: uSize, index: 0)
+            e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: 900)
+
+            if ribbonCount > 0 {
+                e.setRenderPipelineState(ribbons)
+                e.setDepthStencilState(lessWrite)
+                e.setVertexBuffer(ribbonBuffers[frameIndex], offset: 0, index: 0)
+                e.setVertexBytes(&U, length: uSize, index: 1)
+                e.setFragmentBytes(&U, length: uSize, index: 0)
+                for d in ribbonDraws { e.drawPrimitives(type: .triangleStrip, vertexStart: d.start, vertexCount: d.count) }
+            }
+
+            if planulaWeight < 1 {
+                e.setRenderPipelineState(bellBack)
+                e.setDepthStencilState(lessWrite)
+                e.setCullMode(.front)
+                e.setFrontFacing(.counterClockwise)
+                e.setVertexBuffer(bellVertices, offset: 0, index: 0)
+                e.setVertexBytes(&U, length: uSize, index: 1)
+                e.setFragmentBytes(&U, length: uSize, index: 0)
+                e.drawIndexedPrimitives(type: .triangle, indexCount: bellIndexCount, indexType: .uint32,
+                                        indexBuffer: bellIndices, indexBufferOffset: 0)
+            }
+            e.endEncoding()
+        }
+
+        // 2. Jelly, in 4x MSAA, refracting the scene.
+        let p2 = MTLRenderPassDescriptor()
+        p2.colorAttachments[0].texture = msaaColor
+        p2.colorAttachments[0].resolveTexture = jelly
+        p2.colorAttachments[0].loadAction = .dontCare
+        p2.colorAttachments[0].storeAction = .multisampleResolve
+        p2.depthAttachment.texture = msaaDepth
+        p2.depthAttachment.loadAction = .clear
+        p2.depthAttachment.clearDepth = 1
+        p2.depthAttachment.storeAction = .dontCare
+        if let e = commandBuffer.makeRenderCommandEncoder(descriptor: p2) {
+            e.label = "jelly"
+            e.setRenderPipelineState(copy)
+            e.setDepthStencilState(noDepth)
+            e.setFragmentTexture(scene, index: 0)
+            e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+
+            e.setFragmentBytes(&U, length: uSize, index: 0)
+            e.setFragmentTexture(scene, index: 0)
+            // The planula first, so a bell fading in during the change lies over it.
+            if planulaWeight > 0 {
+                e.setRenderPipelineState(planula)
+                e.setDepthStencilState(lessWrite)
+                e.setCullMode(.back)
+                e.setFrontFacing(.counterClockwise)
+                e.setVertexBuffer(sphereVertices, offset: 0, index: 0)
+                e.setVertexBytes(&U, length: uSize, index: 1)
+                e.drawIndexedPrimitives(type: .triangle, indexCount: sphereIndexCount, indexType: .uint32,
+                                        indexBuffer: sphereIndices, indexBufferOffset: 0)
+                e.setCullMode(.none)
+                e.setRenderPipelineState(cilia)
+                e.setDepthStencilState(lessRead)
+                e.setVertexBytes(&U, length: uSize, index: 0)
+                e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 12, instanceCount: 700)
+            }
+            if planulaWeight < 1 {
+                e.setRenderPipelineState(bellFront)
+                e.setDepthStencilState(lessWrite)
+                e.setCullMode(.back)
+                e.setFrontFacing(.counterClockwise)
+                e.setVertexBuffer(bellVertices, offset: 0, index: 0)
+                e.setVertexBytes(&U, length: uSize, index: 1)
+                e.drawIndexedPrimitives(type: .triangle, indexCount: bellIndexCount, indexType: .uint32,
+                                        indexBuffer: bellIndices, indexBufferOffset: 0)
+            }
+            e.setCullMode(.none)
+            if sparkCount > 0 {
+                e.setRenderPipelineState(sparks)
+                e.setDepthStencilState(lessRead)
+                e.setVertexBuffer(sparkBuffers[frameIndex], offset: 0, index: 0)
+                e.setVertexBytes(&U, length: uSize, index: 1)
+                e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: sparkCount)
+            }
+            e.endEncoding()
+        }
+
+        // 3. Bloom: down, then up.
+        var src = jelly
+        for t in targets.down {
+            fullscreen(commandBuffer, down, target: t, label: "bloom down") { e in
+                e.setFragmentTexture(src, index: 0)
+                var texel = SIMD2<Float>(1 / Float(src.width), 1 / Float(src.height))
+                e.setFragmentBytes(&texel, length: 8, index: 0)
+            }
+            src = t
+        }
+        var low = targets.down[targets.down.count - 1]
+        for i in stride(from: targets.up.count - 1, through: 0, by: -1) {
+            let target = targets.up[i], high = targets.down[i]
+            let lowTex = low
+            fullscreen(commandBuffer, up, target: target, label: "bloom up") { e in
+                e.setFragmentTexture(lowTex, index: 0)
+                e.setFragmentTexture(high, index: 1)
+                var texel = SIMD2<Float>(1 / Float(lowTex.width), 1 / Float(lowTex.height))
+                e.setFragmentBytes(&texel, length: 8, index: 0)
+            }
+            low = target
+        }
+
+        // 4. Composite into LDR at render scale.
+        let blur1 = targets.down[0], blur2 = targets.down[1], bloom = targets.up[0]
+        fullscreen(commandBuffer, composite, target: ldr, label: "composite") { e in
+            e.setFragmentBytes(&U, length: uSize, index: 0)
+            e.setFragmentTexture(jelly, index: 0)
+            e.setFragmentTexture(depth, index: 1)
+            e.setFragmentTexture(blur1, index: 2)
+            e.setFragmentTexture(blur2, index: 3)
+            e.setFragmentTexture(bloom, index: 4)
+        }
+
+        // 5. Upscale and present.
+        var presentSource: MTLTexture = ldr
+        #if canImport(MetalFX)
+        if let scaler, let upscaled = targets.upscaled {
+            scaler.colorTexture = ldr
+            scaler.outputTexture = upscaled
+            scaler.encode(commandBuffer: commandBuffer)
+            presentSource = upscaled
+        }
+        #endif
+        let finalSource = presentSource
+        fullscreen(commandBuffer, present, target: output, label: "present") { e in
+            e.setFragmentBytes(&U, length: uSize, index: 0)
+            e.setFragmentTexture(finalSource, index: 0)
+        }
+    }
+
+    private func fullscreen(_ cb: MTLCommandBuffer, _ pso: MTLRenderPipelineState, target: MTLTexture, label: String,
+                            bind: (MTLRenderCommandEncoder) -> Void) {
+        let d = MTLRenderPassDescriptor()
+        d.colorAttachments[0].texture = target
+        d.colorAttachments[0].loadAction = .dontCare
+        d.colorAttachments[0].storeAction = .store
+        guard let e = cb.makeRenderCommandEncoder(descriptor: d) else { return }
+        e.label = label
+        e.setRenderPipelineState(pso)
+        bind(e)
+        e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        e.endEncoding()
+    }
+
+    // MARK: Targets
+
+    private func ensureTargets(outWidth: Int, outHeight: Int) {
+        guard outWidth != targets.outWidth || outHeight != targets.outHeight || renderScale != targets.scale else { return }
+        let w = max(Int(Float(outWidth) * renderScale), 8), h = max(Int(Float(outHeight) * renderScale), 8)
+        var t = Targets()
+        t.width = w; t.height = h; t.outWidth = outWidth; t.outHeight = outHeight; t.scale = renderScale
+        func tex(_ f: MTLPixelFormat, _ w: Int, _ h: Int, samples: Int = 1, usage: MTLTextureUsage = [.renderTarget, .shaderRead],
+                 storage: MTLStorageMode = .private) -> MTLTexture? {
+            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: f, width: w, height: h, mipmapped: false)
+            d.usage = usage
+            d.storageMode = storage
+            if samples > 1 {
+                d.textureType = .type2DMultisample
+                d.sampleCount = samples
+            }
+            return device.makeTexture(descriptor: d)
+        }
+        #if os(iOS)
+        let transient = MTLStorageMode.memoryless
+        #else
+        let transient = MTLStorageMode.private
+        #endif
+        t.scene = tex(hdrFormat, w, h)
+        t.depth = tex(depthFormat, w, h)
+        t.msaaColor = tex(hdrFormat, w, h, samples: msaa, usage: .renderTarget, storage: transient)
+        t.msaaDepth = tex(depthFormat, w, h, samples: msaa, usage: .renderTarget, storage: transient)
+        t.jelly = tex(hdrFormat, w, h)
+        t.ldr = tex(ldrFormat, w, h)
+        var bw = w, bh = h
+        for _ in 0..<5 {
+            bw = max(bw / 2, 1); bh = max(bh / 2, 1)
+            if let d = tex(hdrFormat, bw, bh) { t.down.append(d) }
+        }
+        for i in 0..<4 {
+            if let u = tex(hdrFormat, t.down[i].width, t.down[i].height) { t.up.append(u) }
+        }
+        usesMetalFX = false
+        #if canImport(MetalFX)
+        scaler = nil
+        if renderScale < 1, MTLFXSpatialScalerDescriptor.supportsDevice(device) {
+            let d = MTLFXSpatialScalerDescriptor()
+            d.inputWidth = w; d.inputHeight = h
+            d.outputWidth = outWidth; d.outputHeight = outHeight
+            d.colorTextureFormat = ldrFormat
+            d.outputTextureFormat = ldrFormat
+            d.colorProcessingMode = .perceptual
+            if let s = d.makeSpatialScaler(device: device) {
+                t.upscaled = tex(ldrFormat, outWidth, outHeight, usage: s.outputTextureUsage.union([.shaderRead]))
+                scaler = s
+                usesMetalFX = t.upscaled != nil
+            }
+        }
+        #endif
+        targets = t
+    }
+
+    // MARK: Per-frame data
+
+    private func uniforms(life: Life, body: BodyModel) -> FrameUniforms {
+        let g = life.genome.body
+        let s = life.state
+        let p = s.pressures
+        let form = body.form ?? Form(g)
+        let stage = body.stage
+        let b = body.bell
+        let cam = body.camera
+        let night = s.isNight
+        let sleeping = s.activity == .sleep
+        let hiding = s.activity == .hide
+        var U = FrameUniforms()
+        U.viewProj = cam.viewProj
+        U.invViewProj = cam.invViewProj
+        U.view = cam.view
+        U.bellModel = b.model
+        U.camPos = cam.eye.w(Float(body.time))
+        let w = Float(targets.width), h = Float(targets.height)
+        U.screen = SIMD4<Float>(w, h, 1 / w, 1 / h)
+        U.lightDir = simd_normalize(SIMD3<Float>(0.25, 1, 0.15)).w(night ? 0.45 : 1)
+        let dim: Double = night ? 0.55 : 1
+        let h1 = g.hues[1]
+        // Deep water, nearly black: the genome's second hue, high up where the light comes from.
+        let top = Color3.linear(h1, 0.6, 0.2 * dim), bottom = Color3.linear(h1, 0.55, 0.03 * dim)
+        U.waterTop = top.w(1)
+        U.waterBottom = bottom.w(1)
+        U.fog = (bottom * 0.55 + top * 0.45).w(0.11)
+        U.hue0 = Color3.linear(g.hues[0], min(g.saturation + 0.15, 1), 1).w(1)
+        U.hue1 = Color3.linear(g.hues[1], min(g.saturation + 0.25, 1), 1).w(1)
+        U.hue2 = Color3.linear(g.hues[2], min(g.saturation + 0.2, 1), 1).w(1)
+        let shrink: Float = (hiding ? 0.9 : 1) * (1 - 0.06 * Float(p.unease))
+        U.bellA = SIMD4<Float>(b.R * shrink, b.H * shrink, b.cut * shrink, b.phiMax)
+        U.bellB = SIMD4<Float>(b.innerR * shrink, b.innerH * shrink, b.innerPhiMax, Float(form.jiggle))
+        U.bellC = SIMD4<Float>(b.contraction, Float(stage.arms), Float(stage.web), stage.arms > 0.5 ? 8 : Float(form.scallops))
+        U.bellD = SIMD4<Float>(Float(form.scallopDepth * stage.dome) * 0.5, Float(form.canals), form.branched ? 1 : 0, Float(stage.canals))
+        U.bellE = SIMD4<Float>(Float(stage.margin), Float(stage.gonads), Float(form.gonadShape), Float(form.gonadSize))
+        let light = (0.45 + 0.55 * p.arousal + 0.2 * p.curiosity) * (sleeping ? 0.35 : 1) * (night ? 0.7 : 1)
+        let ripple0 = Float(g.ripplePhases.first ?? 0)
+        U.mood = SIMD4<Float>(body.iridescence + ripple0, Float(light), Float(p.valence), Float(p.unease))
+        U.mood2 = SIMD4<Float>(body.scatter, sleeping ? 1 : 0, night ? 1 : 0, body.flinch)
+        U.mood3 = SIMD4<Float>(Float(p.warmth), Float(p.arousal), Float(p.curiosity), Float(form.organGlow))
+        U.mood4 = SIMD4<Float>(Float(form.milk), Float(stage.patina), Float(stage.planula), body.ciliaPhase)
+        U.burst = body.burstPoint.w(body.burstAge)
+        U.touch = SIMD4<Float>(body.burstStrength, body.burstWarm, body.strokeAt, body.strokeLevel)
+        U.touch2 = SIMD4<Float>(body.strokePhase, body.hold, Float(body.maturity), body.squash)
+        U.planula = SIMD4<Float>(b.R * 0.95, b.R * 0.62, body.spin, 0)
+        let focus = simd_length(cam.eye - body.position)
+        U.dof = SIMD4<Float>(focus, 1.2 + b.R, 1, 0)
+        U.post = SIMD4<Float>(0.06, 1.0, 0.02, 0.4)
+        U.seabed = SIMD4<Float>(Water.seabedY, night ? 0.35 : 0.9, renderScale, 0)
+        return U
+    }
+
+    /// Tentacles and oral arms as camera-facing ribbons. Oral arms twist and ruffle.
+    private func fillRibbons(body: BodyModel, buffer: MTLBuffer) -> Int {
+        ribbonDraws.removeAll(keepingCapacity: true)
+        let v = buffer.contents().bindMemory(to: RibbonVertex.self, capacity: Self.maxRibbonVertices)
+        var n = 0
+        let eye = body.camera.eye
+        let R = body.bell.R
+        let grownT = Float(body.stage.tentacles), grownO = Float(body.stage.oral)
+        let frill = Float(body.form?.frill ?? 0.5)
+        let t = Float(body.time)
+        func emit(_ raw: [SIMD3<Float>], kind: Float, id: Float, width: (Float) -> Float, ruffle: (Float, Int) -> (Float, Float),
+                  alpha: Float) {
+            // Smooth the chain with a Catmull-Rom spline, three points per segment.
+            smooth.removeAll(keepingCapacity: true)
+            for i in 0..<raw.count - 1 {
+                let p0 = raw[max(i - 1, 0)], p1 = raw[i], p2 = raw[i + 1], p3 = raw[min(i + 2, raw.count - 1)]
+                for k in 0..<3 {
+                    let u = Float(k) / 3, u2 = u * u, u3 = u2 * u
+                    let a = 2 * p1 + (p2 - p0) * u
+                    let b = (2 * p0 - 5 * p1 + 4 * p2 - p3) * u2 + (3 * p1 - p0 - 3 * p2 + p3) * u3
+                    smooth.append(0.5 * (a + b))
+                }
+            }
+            smooth.append(raw[raw.count - 1])
+            let pts = smooth
+            let count = pts.count
+            guard count > 1, n + count * 2 <= Self.maxRibbonVertices else { return }
+            let start = n
+            for i in 0..<count {
+                let a = pts[max(i - 1, 0)], b = pts[min(i + 1, count - 1)]
+                let tangent = simd_normalize(b - a + SIMD3<Float>(0, 1e-6, 0))
+                let toCam = simd_normalize(eye - pts[i])
+                var side = simd_cross(tangent, toCam)
+                let l = simd_length(side)
+                side = l > 1e-5 ? side / l : SIMD3<Float>(1, 0, 0)
+                let f = Float(i) / Float(count - 1)
+                let w = width(f)
+                let (rl, rr) = ruffle(f, i)
+                v[n] = RibbonVertex(position: (pts[i] + side * (w + rl)).w(-1), data: SIMD4<Float>(f, kind, id, alpha))
+                v[n + 1] = RibbonVertex(position: (pts[i] - side * (w + rr)).w(1), data: SIMD4<Float>(f, kind, id, alpha))
+                n += 2
+            }
+            ribbonDraws.append((start, n - start))
+        }
+        if grownO > 0.03 {
+            for (k, arm) in body.oralArms.enumerated() {
+                let phase = Float(k) * 1.9
+                emit(arm.points, kind: 1, id: Float(k), width: { f in
+                    // Wide near the mouth, tapering; the ribbon twists, so it narrows where it turns edge-on.
+                    let twist = abs(cos(f * 5 + phase + t * 0.3)) * 0.7 + 0.3
+                    return R * 0.11 * (1 - 0.55 * f) * (0.4 + 0.6 * grownO) * twist * min(f * 8 + 0.2, 1)
+                }, ruffle: { f, i in
+                    let a = R * 0.035 * frill * sin(Float(i) * 0.45 + t * 1.1 + phase) * (0.3 + f)
+                    let b = R * 0.035 * frill * sin(Float(i) * 0.55 - t * 0.9 + phase * 0.7) * (0.3 + f)
+                    return (a, b)
+                }, alpha: grownO)
+            }
+        }
+        if grownT > 0.03 {
+            let width = max(R * 0.011, 0.009)
+            for (k, c) in body.tentacles.enumerated() {
+                emit(c.points, kind: 0, id: Float(k), width: { f in width * (1 - 0.55 * f) }, ruffle: { _, _ in (0, 0) },
+                     alpha: min(grownT, 1))
+            }
+        }
+        return n
+    }
+
+    /// Sparks from touch, and the light flecks of the trails it made on the seabed.
+    private func fillSparks(life: Life, body: BodyModel, buffer: MTLBuffer) -> Int {
+        let out = buffer.contents().bindMemory(to: SparkInstance.self, capacity: Self.maxSparks)
+        var n = 0
+        let t = Float(body.time)
+        for s in body.sparks where s.delay <= 0 && s.alpha > 0 && n < Self.maxSparks {
+            let tw = 0.65 + 0.35 * sin(t * 9 + s.hue * 40)
+            let c: SIMD3<Float> = switch s.tone {
+            case 1: Color3.rgb(Double(0.08 + 0.04 * s.hue), 0.6, 1)
+            case 2: Color3.rgb(Double(0.45 + 0.05 * s.hue), 0.7, 1)
+            default: Color3.rgb(Double((0.95 - (s.hue + t * 0.35).truncatingRemainder(dividingBy: 1) * 0.85)), 0.75, 1)
+            }
+            out[n] = SparkInstance(position: s.p.w(0.02 * s.size), color: (c * min(s.alpha, 1) * tw * 1.6).w(0), velocity: s.v.w(0))
+            n += 1
+        }
+        // Trails: a wake of comb-light flecks along a curve on the sand, shimmering.
+        for trace in life.state.traces where trace.kind == .scribble {
+            let v = Float(trace.variant % 1000) / 1000
+            let base = tracePoint(trace)
+            for i in 0..<18 where n < Self.maxSparks {
+                let f = Float(i) / 17
+                let p = base + SIMD3<Float>((f - 0.5) * 0.7, 0.03, sin(f * (4 + v * 5) + v * 6) * 0.12)
+                let shimmer = 0.5 + 0.5 * sin(t * 2.2 - f * 9)
+                let h = Double((f * 1.6 + t * 0.15).truncatingRemainder(dividingBy: 1))
+                let c = Color3.rgb(0.95 - h * 0.85, 0.75, 1) * (0.3 + 0.6 * shimmer) * 0.6
+                out[n] = SparkInstance(position: p.w(0.012), color: c.w(0), velocity: SIMD4<Float>())
+                n += 1
+            }
+        }
+        return n
+    }
+
+    private func tracePoint(_ t: Trace) -> SIMD3<Float> {
+        SIMD3<Float>((Float(t.x) - 0.5) * 3.6, Water.seabedY, -3.5 + Float(t.y) * 4.5)
+    }
+
+    /// Beads (and stacks of them) first, then woven rings; returns both counts.
+    private func fillObjects(life: Life, buffer: MTLBuffer) -> (beads: Int, rings: Int) {
+        let out = buffer.contents().bindMemory(to: ObjectInstance.self, capacity: Self.maxObjects)
+        let g = life.genome.body
+        let now = life.state.tick
+        var n = 0
+        func age(_ t: Trace) -> Float { Float(max(0.5, 0.95 - Double(now - t.tick) / 86_400 * 0.05)) }
+        for t in life.state.traces where (t.kind == .pebble || t.kind == .stack) && n < Self.maxObjects - 8 {
+            let v = Float(t.variant % 1000) / 1000
+            let base = tracePoint(t)
+            let count = t.kind == .pebble ? 1 : 2 + Int(t.variant % 3)
+            var y: Float = 0
+            for i in 0..<count {
+                let r = (t.kind == .pebble ? 0.07 + 0.05 * v : 0.09 - Float(i) * 0.015)
+                let hue = Color3.rgb(g.hues[(i + Int(t.variant % 3)) % 3], 0.7, 1)
+                let pos = base + SIMD3<Float>((v - 0.5) * Float(i) * 0.03, y + r, 0)
+                y += r * 1.85
+                let m = simd_float4x4(columns: (SIMD4<Float>(r, 0, 0, 0), SIMD4<Float>(0, r, 0, 0),
+                                               SIMD4<Float>(0, 0, r, 0), pos.xyz1))
+                out[n] = ObjectInstance(model: m, color: hue.w(0), params: SIMD4<Float>(v + Float(i) * 0.3, age(t), 0, 0))
+                n += 1
+            }
+        }
+        let beads = n
+        for t in life.state.traces where t.kind == .nest && n < Self.maxObjects {
+            let v = Float(t.variant % 1000) / 1000
+            let hue = Color3.rgb(g.hues[Int(t.variant % 3)], 0.6, 1)
+            let r: Float = 0.32 + 0.06 * v
+            let pos = tracePoint(t) + SIMD3<Float>(0, 0.03, 0)
+            let a = v * 6
+            let m = simd_float4x4(columns: (SIMD4<Float>(r * cos(a), 0, r * sin(a), 0), SIMD4<Float>(0, r * 0.6, 0, 0),
+                                           SIMD4<Float>(-r * sin(a), 0, r * cos(a), 0), pos.xyz1))
+            out[n] = ObjectInstance(model: m, color: hue.w(1), params: SIMD4<Float>(v, age(t), 0, 0))
+            n += 1
+        }
+        return (beads, n - beads)
+    }
+}
+
+enum RendererError: Error { case setup(String) }
+
+/// GPU frame time, written from Metal's completion thread and read on the main actor.
+final class GPUTiming: @unchecked Sendable {
+    private let lock = NSLock()
+    private var last = 0.0
+    private var samples: [Double] = []
+
+    func record(_ seconds: Double) {
+        lock.lock()
+        last = seconds * 1000
+        samples.append(last)
+        if samples.count > 600 { samples.removeFirst() }
+        lock.unlock()
+    }
+
+    /// Last frame, and the median and 95th percentile over recent frames, in milliseconds.
+    var summary: (last: Double, median: Double, p95: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        let s = samples.sorted()
+        guard !s.isEmpty else { return (0, 0, 0) }
+        return (last, s[s.count / 2], s[min(Int(Double(s.count) * 0.95), s.count - 1)])
+    }
+
+    func reset() {
+        lock.lock()
+        samples.removeAll()
+        lock.unlock()
+    }
+}
+
+// GPU-side layouts; must match the structs of the same name in Renderer.metal.
+struct RibbonVertex {
+    var position: SIMD4<Float>
+    var data: SIMD4<Float>
+}
+
+struct SparkInstance {
+    var position: SIMD4<Float>
+    var color: SIMD4<Float>
+    var velocity: SIMD4<Float>
+}
+
+struct ObjectInstance {
+    var model: simd_float4x4
+    var color: SIMD4<Float>
+    var params: SIMD4<Float>
+}

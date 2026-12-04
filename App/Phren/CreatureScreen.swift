@@ -11,22 +11,21 @@ struct CreatureScreen: View {
     var body: some View {
         GeometryReader { geo in
             if let life = store.life {
-                TimelineView(.animation) { timeline in
-                    let _ = bodyModel.sceneSize = geo.size
-                    let _ = bodyModel.update(to: timeline.date, state: life.state, genome: life.genome)
-                    World.scene(size: geo.size, life: life, body: bodyModel)
+                ZStack {
+                    CreatureView(store: store, bodyModel: bodyModel)
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { g in
+                                    touch.changed(g, in: geo.size, life: life, body: bodyModel)
+                                }
+                                .onEnded { g in
+                                    touch.ended(g, in: geo.size, life: life, body: bodyModel)
+                                }
+                        )
                 }
                 .ignoresSafeArea()
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { g in
-                            touch.changed(g, in: geo.size, life: life, body: bodyModel)
-                        }
-                        .onEnded { g in
-                            touch.ended(g, in: geo.size, life: life, body: bodyModel)
-                        }
-                )
                 .onAppear {
                     touch.onTouch = { kind, strength in
                         store.touch(kind, strength: strength)
@@ -68,7 +67,7 @@ final class TouchReader {
     func changed(_ g: DragGesture.Value, in size: CGSize, life: Life, body: BodyModel) {
         let scene = CGPoint(x: g.location.x / size.width, y: g.location.y / size.height)
         if lastPoint == nil {
-            startedOnBody = World.isOnBody(scene, size: size, life: life, body: body)
+            startedOnBody = body.touches(scene)
             startDate = Date()
             travelled = 0
             if !startedOnBody {

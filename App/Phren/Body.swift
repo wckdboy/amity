@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import PhrenCore
+import simd
 
 /// How a genome is built as a jellyfish, as the app reads it. The genome itself is untouched.
 ///
@@ -114,7 +115,7 @@ struct Stage: Equatable, Sendable {
             break
         }
         size = sz
-        planula = 1 - s(0.75, 1.15, m)
+        planula = 1 - s(0.85, 1.1, m)
         arms = 1 - s(1.6, 2.7, m)
         web = 0.36 + 0.64 * s(1.4, 2.7, m)
         dome = s(1.3, 3.0, m)
@@ -129,46 +130,45 @@ struct Stage: Equatable, Sendable {
     }
 }
 
-/// The bell's geometry this frame, in points: radius, height, the margin plane, the
-/// subumbrellar cavity, and how far the bell's origin sits behind the body's centre.
-struct Bell: Sendable {
-    var R: Double, H: Double, cut: Double
-    var innerR: Double, innerH: Double
-    var shift: Double
-    /// Screen frame: heading (apex direction) and tilt toward the person.
-    var ch: Double, sh: Double, ct: Double, st: Double
-    var center: CGPoint
-    var contraction: Double
+/// The bell's shape this frame, in world units, in its own object space: apex along +y, origin at
+/// the centre of the outer ellipsoid. `model` places it in the world.
+struct BellShape: Sendable {
+    var R: Float = 1, H: Float = 0.7, cut: Float = 0
+    var innerR: Float = 0.9, innerH: Float = 0.5
+    var contraction: Float = 0
+    var model = matrix_identity_float4x4
+    /// Rotation part of `model`, and the object origin in the world.
+    var basis = matrix_identity_float3x3
+    var origin = SIMD3<Float>()
 
-    /// The bell's origin on screen.
-    var origin: CGPoint { CGPoint(x: center.x - shift * ch, y: center.y - shift * sh) }
+    var phiMax: Float { acos(min(max(cut / H, -0.95), 0.95)) }
+    var innerPhiMax: Float { acos(min(max(cut / max(innerH, 0.01), -0.95), 0.95)) }
 
-    /// Projects a point in bell coordinates (across, depth, along the axis) to the screen.
-    func project(across u: Double, depth v: Double, axis a: Double) -> CGPoint {
-        let w = ct * a - st * v
-        let o = origin
-        return CGPoint(x: o.x + w * ch - u * sh, y: o.y + w * sh + u * ch)
+    func toWorld(_ p: SIMD3<Float>) -> SIMD3<Float> { origin + basis * p }
+    func toObject(_ p: SIMD3<Float>) -> SIMD3<Float> { basis.transpose * (p - origin) }
+
+    /// The margin point at angle `theta`, in object space.
+    func margin(_ theta: Float) -> SIMD3<Float> {
+        let r = R * sin(phiMax) * (1 - 0.26 * contraction)
+        return SIMD3<Float>(r * cos(theta), cut * (1 + 0.18 * contraction), r * sin(theta))
     }
 
-    /// A screen point in the bell's screen frame: points along the axis from the origin, across.
-    func frame(_ pt: CGPoint) -> (along: Double, across: Double) {
-        let o = origin
-        let dx = pt.x - o.x, dy = pt.y - o.y
-        return (dx * ch + dy * sh, -dx * sh + dy * ch)
-    }
-
-    /// Normalized distance from the origin against the dome's outline (1 on it), and whether the
-    /// point is on the dome side of the margin.
-    func dome(_ along: Double, _ across: Double) -> (d: Double, above: Bool) {
-        let alongExtent = ((H * ct) * (H * ct) + (R * st) * (R * st)).squareRoot()
-        let x = along / max(alongExtent, 1), y = across / max(R, 1)
-        // Only strictly above the whole margin ellipse: below it is the opening, where tentacles
-        // on the far side of the margin may show through.
-        return ((x * x + y * y).squareRoot(), along > cut * ct + R * abs(st) + 2)
+    /// Where a ray meets the bell's bounding ellipsoid, if it does.
+    func hit(origin o: SIMD3<Float>, dir d: SIMD3<Float>, scale: Float = 1.15) -> SIMD3<Float>? {
+        let mid = (H + cut) / 2
+        let half = SIMD3<Float>(R * scale, max((H - cut) / 2, R * 0.2) * scale + R * 0.1, R * scale)
+        let oo = (toObject(o) - SIMD3<Float>(0, mid, 0)) / half
+        let dd = (basis.transpose * d) / half
+        let a = simd_dot(dd, dd), b = 2 * simd_dot(oo, dd), c = simd_dot(oo, oo) - 1
+        let disc = b * b - 4 * a * c
+        guard disc >= 0 else { return nil }
+        let t = (-b - disc.squareRoot()) / (2 * a)
+        guard t > 0 else { return nil }
+        return o + d * t
     }
 }
 
-/// A small seeded generator, so the snapshot harness can render the same motion every run.
+/// A seeded generator, so the snapshot harness renders the same motion every run.
 struct SplitMix: RandomNumberGenerator {
     var state: UInt64
     mutating func next() -> UInt64 {
@@ -180,228 +180,198 @@ struct SplitMix: RandomNumberGenerator {
     }
 }
 
-/// A spark of light thrown into the water by a touch. It flies out, hangs, then drains back
-/// into the bell. Scene points.
+/// A spark of light thrown into the water by a touch: it flies out, hangs, then drains back into
+/// the bell. World units.
 struct Spark: Sendable {
-    var x: Double, y: Double
-    var vx: Double, vy: Double
-    var age: Double
-    /// Seconds before it appears, so a burst unrolls instead of popping.
-    var delay: Double
-    /// When it turns home, and where on the bell it goes back to (angle around the centre).
-    var turn: Double
-    var home: Double
-    var hue: Double
-    var size: Double
+    var p: SIMD3<Float>
+    var v: SIMD3<Float>
+    var age: Float
+    var delay: Float
+    var turn: Float
+    /// Where on the bell it returns to, in object space.
+    var home: SIMD3<Float>
+    var hue: Float
+    var size: Float
     /// 0: spectral, 1: warm, 2: blue-green.
     var tone: Int
-    var alpha = 0.0
+    var alpha: Float = 0
+}
+
+/// A tentacle or oral arm: a 3D Verlet chain pinned at its root.
+struct Chain: Sendable {
+    var points: [SIMD3<Float>]
+    var previous: [SIMD3<Float>]
+
+    init(anchor: SIMD3<Float>, count: Int, spacing: Float) {
+        points = (0..<count).map { anchor - SIMD3<Float>(0, Float($0) * spacing, 0) }
+        previous = points
+    }
 }
 
 /// The body's moment-to-moment motion: a view of the creature, never part of its identity.
-/// It reads the life core's state and moves with simple physics, so movement shows intention
-/// (approach, hesitation, retreat) without any canned animation. It swims the way a medusa does:
-/// each contraction of the bell is a push along its apex, and it steers by turning the bell.
+/// It reads the life core's state and moves with simple physics in 3D, so movement shows intention
+/// (approach, hesitation, retreat) without canned animation. It swims the way a medusa does: each
+/// contraction is a jet along the bell's axis, and it steers by turning the bell.
 /// It may use its own randomness; it never writes back into creature state.
 ///
 /// Layout, for the physics work that follows: `pulse` drives the bell, `thrust`, `intentForce`
-/// and `dragForce` are the forces, `integrate` moves it, `Tentacle.step` runs the chains, and
-/// touch light lives under `Touch light`.
+/// and `dragForce` act on the body, `integrate` moves it, `stepChains` runs tentacles and oral arms
+/// (gravity, buoyancy, drag in `flow`, collision with the bell), and touch light is under
+/// `Touch light`.
 @MainActor
 final class BodyModel {
-    /// Position in the scene, each coordinate in [0, 1].
-    private(set) var position = CGPoint(x: 0.5, y: 0.55)
-    private var velocity = CGVector.zero
-    private var target = CGPoint(x: 0.5, y: 0.55)
-    /// Where it is looking, as an offset in [-1, 1].
-    private(set) var look = CGVector.zero
-    private var lookTarget = CGVector.zero
+    /// Bell centre in world units.
+    private(set) var position = SIMD3<Float>(0, 0.2, 0)
+    private var velocity = SIMD3<Float>()
+    private var target = SIMD3<Float>(0, 0.2, 0)
+    /// Unit vector from the bell's centre to its apex.
+    private(set) var axis = SIMD3<Float>(0, 1, 0)
 
-    private(set) var breathPhase = 0.0
     private(set) var time = 0.0
+    private(set) var breathPhase = 0.0
     private var hesitateUntil = 0.0
     private var dwellUntil = 0.0
     private var lastActivity: Activity?
     private var lastDate: Date?
     private var rng: SplitMix
 
-    /// Where the person's finger is, if touching, in scene coordinates.
+    /// Where the person's finger is, if touching, in scene coordinates (0...1, y down).
     var finger: CGPoint?
-    /// Short-lived reactions to touch: a squash or flinch, decaying to zero.
-    private(set) var squash = 0.0
-    private(set) var flinch = 0.0
+    private(set) var squash: Float = 0
+    private(set) var flinch: Float = 0
 
     /// Growth, 0 to 5: planula, ephyra, young medusa, medusa, elder. Set by the view.
     /// Until the life core exposes `growth.maturity`, the app shows the adult medusa.
     var maturity = 3.5
     private(set) var stage = Stage(3.5)
-
     private(set) var form: Form?
     private var formSeed: UInt64?
-    /// Screen-plane angle the apex points along (y down; -pi/2 is straight up).
-    private(set) var heading = -Double.pi / 2
-    /// How far the apex turns toward the person, in [-1, 1] (negative: shows its underside).
-    private(set) var tilt = 0.15
-    /// The pulse: phase within the current beat, and the bell's contraction in [0, 1].
+
+    /// Viewport aspect (width over height), camera tilt for parallax, and how close the camera is
+    /// framed on the creature (0 the whole water, 1 a close-up). Set by the view or the harness.
+    var aspect: Float = 393.0 / 852.0
+    var cameraTilt = CGVector.zero
+    var framing: Float = 0
+    private(set) var camera = Camera(aspect: 393.0 / 852.0, time: 0, tilt: .zero, framing: 0, focus: .zero)
+
+    // The pulse.
     private(set) var pulsePhase = 0.0
-    private(set) var contraction = 0.0
-    private var lastContraction = 0.0
+    private(set) var contraction: Float = 0
+    private var lastContraction: Float = 0
     private(set) var pulseRate = 0.0
     private var pulseAmp = 0.8
     private var stallUntil = 0.0
     private var flutterUntil = 0.0
-    /// Colour running down the canals, advanced faster on each contraction.
-    private(set) var iridescence = 0.0
-    /// The planula's ciliary beat.
-    private(set) var ciliaPhase = 0.0
-    private(set) var spin = 0.0
-    /// Scene size in points, set by the view; the bell's size follows from it, the form and growth.
-    var sceneSize = CGSize(width: 393, height: 852)
-    /// Adult bell radius in points, before growth.
-    private(set) var adultRadius = 90.0
-    private(set) var bell = Bell(R: 90, H: 60, cut: 0, innerR: 80, innerH: 40, shift: 30,
-                                 ch: 0, sh: -1, ct: 1, st: 0, center: .zero, contraction: 0)
-    private(set) var tentacles: [Tentacle] = []
-    private(set) var oralArms: [Tentacle] = []
-    /// How far the tentacles are paid out, in [0, 1].
-    private(set) var reach = 1.0
-    private(set) var velocityPoints = CGVector.zero
+    private(set) var iridescence: Float = 0
+    private(set) var ciliaPhase: Float = 0
+    private(set) var spin: Float = 0
 
-    // Touch light: a burst running over the bell from the touch point, the pulse knocked out of
-    // rhythm and finding it again, a coherent band under a stroking finger, and a warm slow
-    // heartbeat under a still one.
-    /// Burst origin in the screen frame around the body centre (along the apex, across).
-    private(set) var burstAlong = 0.0
-    private(set) var burstAcross = 0.0
-    private(set) var burstAge = 10.0
-    private(set) var burstStrength = 0.0
-    /// 0: spectral; 1: warm (after a hold).
-    private(set) var burstWarm = 0.0
-    /// How far the bell's light is out of step; decays back to zero.
-    private(set) var scatter = 0.0
-    /// Stroke band position from margin (0) to apex (1).
-    private(set) var strokeAt = 0.0
-    private(set) var strokeLevel = 0.0
-    private(set) var strokePhase = 0.0
-    private(set) var hold = 0.0
+    private(set) var bell = BellShape()
+    private(set) var tentacles: [Chain] = []
+    private(set) var oralArms: [Chain] = []
+    private(set) var reach: Float = 1
+
+    // Touch light: a burst over the bell from the touch point, the rhythm knocked out of step and
+    // finding itself again, a coherent band under a stroking finger, a warm heartbeat under a
+    // still one.
+    private(set) var burstPoint = SIMD3<Float>()
+    private(set) var burstAge: Float = 10
+    private(set) var burstStrength: Float = 0
+    private(set) var burstWarm: Float = 0
+    private(set) var scatter: Float = 0
+    private(set) var strokeAt: Float = 0
+    private(set) var strokeLevel: Float = 0
+    private(set) var strokePhase: Float = 0
+    private(set) var hold: Float = 0
     private var lastFinger: CGPoint?
     private var stillSince = 0.0
     private var stillAnchor = CGPoint.zero
     private var fingerOnBody = false
     private(set) var sparks: [Spark] = []
-    private static let maxSparks = 180
+    static let maxSparks = 240
 
     init(seed: UInt64? = nil) {
         var system = SystemRandomNumberGenerator()
         rng = SplitMix(state: seed ?? system.next())
+        sparks.reserveCapacity(Self.maxSparks)
     }
 
-    private func random(_ lo: Double, _ hi: Double) -> Double {
-        Double.random(in: lo...hi, using: &rng)
+    private func random(_ lo: Float, _ hi: Float) -> Float { Float.random(in: lo...hi, using: &rng) }
+
+    // MARK: Hit testing
+
+    /// Whether a scene point (0...1, y down) is on or near the body: a ray against its bounds.
+    func touches(_ p: CGPoint) -> Bool {
+        let r = camera.ray(p)
+        return bell.hit(origin: r.origin, dir: r.dir, scale: 1.3) != nil
     }
 
-    private var center: CGPoint {
-        CGPoint(x: position.x * sceneSize.width, y: position.y * sceneSize.height)
-    }
-
-    /// A scene point in the screen frame around the body centre: along the apex, across.
-    private func bodyFrame(_ pt: CGPoint) -> (along: Double, across: Double) {
-        let dx = pt.x - center.x, dy = pt.y - center.y
-        return (dx * bell.ch + dy * bell.sh, -dx * bell.sh + dy * bell.ch)
-    }
-
-    /// Whether a scene point (in points) is on or near the body.
-    func touches(_ pt: CGPoint, margin: Double = 1.25) -> Bool {
-        let f = bell.frame(pt)
-        if stage.planula > 0.5 {
-            let r = bell.R
-            let b = bodyFrame(pt)
-            return (b.along * b.along / (r * r * 1.7) + b.across * b.across / (r * r * 0.4)).squareRoot() < margin
-        }
-        return bell.dome(f.along, f.across).d < margin
-    }
-
-    // MARK: Geometry
-
-    private func updateBell() {
-        let form = self.form ?? Form(Genome.Body(hues: [0, 0, 0], saturation: 0.5, lightness: 0.5, size: 0.35,
-                                                  roundness: 0.85, translucency: 0.55, glow: 0.5, eyeSpacing: 0.5,
-                                                  eyeSize: 0.7, wobble: 0.4, ripplePhases: [0.5, 0.5, 0.5, 0.5]))
-        let s = stage
-        let R0 = adultRadius * s.size
-        let c = contraction
-        let aspect = 0.16 + (form.bellAspect - 0.16) * s.dome
-        let cutF = form.marginCut * s.dome
-        // Contracting, the margin pulls in and the bell grows taller.
-        let R = R0 * (1 - 0.08 * c)
-        let H = R0 * aspect * (1 + 0.22 * c)
-        let cut = cutF * H
-        let innerR = R * (1 - form.wallSide - 0.05 * (1 - s.dome))
-        let innerH = H * (1 - form.wallTop) * s.dome + H * 0.45 * (1 - s.dome)
-        let tau = tilt * 1.1
-        let ct = cos(tau), st = sin(tau)
-        bell = Bell(R: R, H: H, cut: cut, innerR: innerR, innerH: innerH, shift: ct * (H + cut) / 2,
-                    ch: cos(heading), sh: sin(heading), ct: ct, st: st, center: center, contraction: c)
+    /// The finger's point in the water at the creature's depth.
+    private func fingerWorld(_ p: CGPoint) -> SIMD3<Float> {
+        let r = camera.ray(p)
+        let t = (position.z - r.origin.z) / (abs(r.dir.z) > 1e-4 ? r.dir.z : -1e-4)
+        return r.origin + r.dir * max(t, 0)
     }
 
     // MARK: Touch
 
     func react(to kind: Touch.Kind) {
-        let at = finger.map { CGPoint(x: $0.x * sceneSize.width, y: $0.y * sceneSize.height) } ?? center
+        let at = finger.map { hitOrNearest($0) } ?? position
         switch kind {
         case .poke:
             squash = 0.18
             burst(at: at, strength: 1, warm: 0, scatter: 1)
-            throwSparks(from: at, count: 70, speed: 200, tone: 0)
+            throwSparks(from: at, count: 80, speed: 2.2, tone: 0)
         case .stroke:
             squash = max(squash, 0.06)
             burst(at: at, strength: 0.55, warm: 0, scatter: 0.2)
-            throwSparks(from: at, count: 22, speed: 120, tone: 0)
+            throwSparks(from: at, count: 24, speed: 1.3, tone: 0)
         case .hold:
-            // Letting go after a hold: a slow warm exhale.
             squash = max(squash, 0.1)
             burst(at: at, strength: 0.9, warm: 1, scatter: 0.35)
-            throwSparks(from: at, count: 36, speed: 90, tone: 1)
+            throwSparks(from: at, count: 40, speed: 1.0, tone: 1)
         case .shake:
             flinch = 1
             scatter = 1.6
             burst(at: at, strength: 0.4, warm: 0, scatter: 1.6)
-            throwSparks(from: at, count: 40, speed: 280, tone: 2)
+            throwSparks(from: at, count: 50, speed: 3.2, tone: 2)
         }
     }
 
-    private func burst(at pt: CGPoint, strength: Double, warm: Double, scatter s: Double) {
-        let f = bodyFrame(pt)
-        burstAlong = f.along
-        burstAcross = f.across
+    private func hitOrNearest(_ p: CGPoint) -> SIMD3<Float> {
+        let r = camera.ray(p)
+        if let h = bell.hit(origin: r.origin, dir: r.dir) { return h }
+        let w = fingerWorld(p)
+        let d = w - position
+        let l = simd_length(d)
+        return l > bell.R ? position + d / l * bell.R : w
+    }
+
+    private func burst(at p: SIMD3<Float>, strength: Float, warm: Float, scatter s: Float) {
+        burstPoint = bell.toObject(p)
         burstAge = 0
         burstStrength = strength
         burstWarm = warm
         scatter = max(scatter, s)
     }
 
-    private func throwSparks(from pt: CGPoint, count: Int, speed: Double, tone: Int) {
-        let c = center
-        let out = atan2(pt.y - c.y, pt.x - c.x)
-        let rim = max(bell.R, bell.H)
-        for i in 0..<count {
-            if sparks.count >= Self.maxSparks { sparks.removeFirst() }
-            // Out over the bell from the touch, fanning round it like light running down the canals.
-            let ang = out + random(-1.3, 1.3) + (i % 2 == 0 ? 0 : .pi * random(0, 0.25))
-            let r = random(0.35, 1.0) * rim
-            let sp = speed * random(0.4, 1.2)
-            sparks.append(Spark(
-                x: c.x + cos(ang) * r * 0.8, y: c.y + sin(ang) * r * 0.8,
-                vx: cos(ang) * sp, vy: sin(ang) * sp,
-                age: 0, delay: random(0, 0.22) * (1 + r / rim),
-                turn: random(0.9, 1.8) + (tone == 1 ? 0.6 : 0),
-                home: random(0, 2 * .pi), hue: random(0, 1), size: random(0.7, 1.8), tone: tone))
+    private func throwSparks(from p: SIMD3<Float>, count: Int, speed: Float, tone: Int) {
+        let out = simd_normalize(p - position + SIMD3<Float>(0, 0, 0.001))
+        for _ in 0..<count {
+            if sparks.count >= Self.maxSparks { sparks.remove(at: 0) }
+            var dir = out + SIMD3<Float>(random(-1, 1), random(-1, 1), random(-1, 1)) * 0.9
+            dir = simd_normalize(dir)
+            let start = position + (p - position) * random(0.5, 1.0) + dir * bell.R * 0.1
+            let home = SIMD3<Float>(random(-0.6, 0.6) * bell.R, random(bell.cut, bell.H * 0.8), random(-0.6, 0.6) * bell.R)
+            sparks.append(Spark(p: start, v: dir * speed * random(0.4, 1.2), age: 0, delay: random(0, 0.25),
+                                turn: random(0.9, 1.8) + (tone == 1 ? 0.6 : 0), home: home,
+                                hue: random(0, 1), size: random(0.7, 1.8), tone: tone))
         }
     }
 
-    /// Reads the finger as the body feels it: is it on the body, moving (stroke light) or still
-    /// (hold light). Classification into events stays with the touch reader.
-    private func feel(dt: Double) {
+    /// Reads the finger as the body feels it: on the body, moving (stroke light) or still (hold).
+    /// Classification into events stays with the touch reader.
+    private func feel(dt: Float) {
         guard let f = finger else {
             fingerOnBody = false
             lastFinger = nil
@@ -409,47 +379,38 @@ final class BodyModel {
             hold = max(hold - dt * 0.9, 0)
             return
         }
-        let pt = CGPoint(x: f.x * sceneSize.width, y: f.y * sceneSize.height)
-        let onBody = touches(pt)
+        let r = camera.ray(f)
+        let hit = bell.hit(origin: r.origin, dir: r.dir, scale: 1.3)
+        let onBody = hit != nil
+        let px = CGPoint(x: f.x * 400, y: f.y * 860)
         if lastFinger == nil {
             stillSince = time
-            stillAnchor = pt
-            if onBody {
-                // Contact: a small flash under the fingertip straight away.
-                burst(at: pt, strength: 0.35, warm: 0, scatter: 0)
-            }
+            stillAnchor = px
+            if let hit { burst(at: hit, strength: 0.35, warm: 0, scatter: 0) }
         }
-        let moved = lastFinger.map { hypot(pt.x - $0.x, pt.y - $0.y) } ?? 0
-        lastFinger = pt
+        let moved = Float(lastFinger.map { hypot(px.x - $0.x, px.y - $0.y) } ?? 0)
+        lastFinger = px
         fingerOnBody = onBody
-        let speed = moved / max(dt, 1e-3)
-
-        if onBody && speed > 40 {
+        if let hit, moved / max(dt, 1e-3) > 40 {
             strokeLevel = min(strokeLevel + dt * 5, 1)
-            let fr = bell.frame(pt)
-            strokeAt = (fr.along / max(bell.ct, 0.3) - bell.cut) / max(bell.H - bell.cut, 1)
-            strokePhase += moved / max(bell.R, 1) * 0.6
-            if random(0, 1) < dt * 22 { throwSparks(from: pt, count: 1, speed: 70, tone: 0) }
+            let o = bell.toObject(hit)
+            let phi = acos(min(max(o.y / max(bell.H, 0.01), -1), 1))
+            strokeAt = min(max(phi / bell.phiMax, 0), 1)
+            strokePhase += moved * 0.012
+            if random(0, 1) < dt * 22 { throwSparks(from: hit, count: 1, speed: 0.8, tone: 0) }
         } else {
             strokeLevel = max(strokeLevel - dt * 1.4, 0)
         }
-        if hypot(pt.x - stillAnchor.x, pt.y - stillAnchor.y) > 14 {
-            stillAnchor = pt
+        if hypot(px.x - stillAnchor.x, px.y - stillAnchor.y) > 14 {
+            stillAnchor = px
             stillSince = time
         }
-        if onBody && time - stillSince > 0.45 {
-            hold = min(hold + dt * 0.7, 1)
-        } else {
-            hold = max(hold - dt * 0.9, 0)
-        }
+        hold = onBody && time - stillSince > 0.45 ? min(hold + dt * 0.7, 1) : max(hold - dt * 0.9, 0)
     }
 
-    private func stepTouchLight(dt: Double) {
+    private func stepTouchLight(dt: Float) {
         burstAge += dt
         scatter = max(scatter - dt * 0.55 * (1 + scatter), 0)
-
-        let c = center
-        let R = bell.R, H = bell.H
         var i = 0
         while i < sparks.count {
             var s = sparks[i]
@@ -461,26 +422,21 @@ final class BodyModel {
             }
             s.age += dt
             if s.age < s.turn {
-                // Out into the water, slowing, with a little drift.
-                let drag = exp(-dt * 2.6)
-                s.vx = s.vx * drag + random(-1, 1) * 30 * dt
-                s.vy = s.vy * drag + random(-1, 1) * 30 * dt - 6 * dt
+                s.v *= exp(-dt * 2.4)
+                s.v += SIMD3<Float>(random(-1, 1), random(-1, 1), random(-1, 1)) * 0.3 * dt
                 s.alpha = min(s.alpha + dt * 8, 1)
             } else {
-                // Drain back into the bell.
-                let hx = c.x + cos(s.home) * R * 0.6, hy = c.y + sin(s.home) * H * 0.4
-                let dx = hx - s.x, dy = hy - s.y
+                let home = bell.toWorld(s.home)
+                let d = home - s.p
                 let pull = min(s.age - s.turn, 1.5) * 9
-                s.vx += (dx * pull - s.vx * 3.2) * dt
-                s.vy += (dy * pull - s.vy * 3.2) * dt
-                let d = (dx * dx + dy * dy).squareRoot()
-                if d < R * 0.7 { s.alpha -= dt * 2.4 }
+                s.v += (d * pull - s.v * 3.2) * dt
+                if simd_length(d) < bell.R * 0.5 { s.alpha -= dt * 2.4 }
                 if s.age > s.turn + 3.5 { s.alpha -= dt * 2 }
             }
-            s.x += s.vx * dt
-            s.y += s.vy * dt
+            s.p += s.v * dt
             if s.alpha <= 0 && s.age > 0.2 {
-                sparks.remove(at: i)
+                sparks.swapAt(i, sparks.count - 1)
+                sparks.removeLast()
             } else {
                 sparks[i] = s
                 i += 1
@@ -491,287 +447,286 @@ final class BodyModel {
     // MARK: Update
 
     func update(to date: Date, state: CreatureState, genome: Genome) {
-        let dt = min(lastDate.map { date.timeIntervalSince($0) } ?? 0, 1.0 / 20)
+        let dt = Float(min(lastDate.map { date.timeIntervalSince($0) } ?? 0, 1.0 / 20))
         lastDate = date
-        time += dt
+        time += Double(dt)
         if formSeed != genome.seed {
             formSeed = genome.seed
             form = Form(genome.body)
         }
         if stage.maturity != maturity { stage = Stage(maturity) }
-        adultRadius = min(sceneSize.width, sceneSize.height) * (form?.radiusScale ?? 0.2)
+        camera = Camera(aspect: aspect, time: time, tilt: cameraTilt, framing: framing, focus: position, focusSize: bell.R)
         let p = state.pressures
         let activity = state.activity
 
-        // A new activity: look first, then go. Hesitation reads as a mind deciding.
         if activity != lastActivity {
             lastActivity = activity
             pickTarget(for: activity, state: state)
-            hesitateUntil = time + random(0.3, 1.2) * (0.6 + p.unease)
+            hesitateUntil = time + Double(random(0.3, 1.2)) * (0.6 + p.unease)
         }
-        if time > dwellUntil && wanders(activity) {
-            pickTarget(for: activity, state: state)
-        }
-        if let finger, activity == .watch || activity == .play || activity == .approach {
-            target = activity == .watch ? target : finger
-            lookTarget = CGVector(dx: (finger.x - position.x) * 3, dy: (finger.y - position.y) * 3)
+        if time > dwellUntil && wanders(activity) { pickTarget(for: activity, state: state) }
+        if let finger, activity == .play || activity == .approach {
+            target = clampToBox(fingerWorld(finger))
         }
 
         feel(dt: dt)
-        guard dt > 0 else {
-            updateBell()
-            return
+        if dt > 0 {
+            pulse(dt: dt, state: state)
+            orient(dt: dt, state: state)
+            integrate(force: intentForce(state: state) + dragForce(), dt: dt)
+            thrust(dt: dt)
+            breathPhase += Double(dt) * (activity == .sleep ? 0.13 : 0.2 + 0.45 * p.arousal) * 2 * .pi
+            squash = max(squash - dt * 0.9, 0)
+            flinch = max(flinch - dt * 0.8, 0)
         }
-        pulse(dt: dt, state: state)
-        orient(dt: dt, state: state)
-        integrate(force: thrust(dt: dt) + intentForce(state: state) + dragForce(), dt: dt)
-
-        if finger == nil, random(0, 1) < dt * (0.8 + 2 * p.curiosity) {
-            lookTarget = CGVector(
-                dx: (target.x - position.x) * 4 + random(-0.5, 0.5) * p.curiosity,
-                dy: (target.y - position.y) * 4 + random(-0.3, 0.3) * p.curiosity)
-        }
-        lookTarget.dx = min(max(lookTarget.dx, -1), 1)
-        lookTarget.dy = min(max(lookTarget.dy, -1), 1)
-        let follow = min(dt * 14, 1)
-        look.dx += (lookTarget.dx - look.dx) * follow
-        look.dy += (lookTarget.dy - look.dy) * follow
-
-        let breathsPerSecond = activity == .sleep ? 0.13 : (0.2 + 0.45 * p.arousal) * (1 - 0.4 * hold)
-        breathPhase += dt * breathsPerSecond * 2 * .pi
-        squash = max(squash - dt * 0.9, 0)
-        flinch = max(flinch - dt * 0.8, 0)
-
         updateBell()
-        stepTentacles(dt: dt, state: state)
-        stepTouchLight(dt: dt)
+        if dt > 0 {
+            stepChains(dt: dt, state: state)
+            stepTouchLight(dt: dt)
+        }
+    }
+
+    private func updateBell() {
+        let form = self.form
+        let s = stage
+        let R0 = Water.sizeUnit * Float(form?.radiusScale ?? 0.2) * Float(s.size)
+        let aspectFull = Float(form?.bellAspect ?? 0.7)
+        let dome = Float(s.dome)
+        let aspect = 0.16 + (aspectFull - 0.16) * dome
+        var b = BellShape()
+        b.R = R0
+        b.H = R0 * aspect
+        b.cut = Float(form?.marginCut ?? 0) * dome * b.H
+        b.innerR = b.R * (1 - Float(form?.wallSide ?? 0.1) - 0.05 * (1 - dome))
+        b.innerH = b.H * (1 - Float(form?.wallTop ?? 0.3)) * dome + b.H * 0.45 * (1 - dome)
+        b.contraction = contraction
+        // Basis: y along the axis; x stays as level as it can.
+        let y = axis
+        var x = simd_cross(y, SIMD3<Float>(0, 0, 1))
+        if simd_length(x) < 1e-3 { x = SIMD3<Float>(1, 0, 0) }
+        x = simd_normalize(x)
+        let z = simd_cross(x, y)
+        b.basis = simd_float3x3(columns: (x, y, z))
+        // Place the bell so `position` is the middle of its height.
+        b.origin = position - y * ((b.H + b.cut) / 2)
+        b.model = simd_float4x4(columns: (x.w(0), y.w(0), z.w(0), b.origin.xyz1))
+        bell = b
     }
 
     // MARK: The pulse
 
-    /// A beat is a quick contraction and a slow relaxation. Arousal sets the pace; unease makes it
-    /// stall or flutter; asleep, it pulses only rarely; held, it slows to a heartbeat.
-    private func pulse(dt: Double, state: CreatureState) {
+    /// A beat is a quick contraction and a slow relaxation with a little jelly overshoot. Arousal
+    /// sets the pace; unease stalls or flutters it; asleep it pulses rarely; held, it slows to a
+    /// warm heartbeat.
+    private func pulse(dt: Float, state: CreatureState) {
         let p = state.pressures
         let sleeping = state.activity == .sleep
         var rate = sleeping ? 0.07 : 0.3 + 0.85 * p.arousal - 0.12 * p.fatigue
         var amp = stage.pulseAmplitude
-        if !sleeping && time > stallUntil && time > flutterUntil && random(0, 1) < dt * p.unease * 1.6 {
+        if !sleeping && time > stallUntil && time > flutterUntil && Double(random(0, 1)) < Double(dt) * p.unease * 1.6 {
             if random(0, 1) < 0.5 {
-                stallUntil = time + random(0.6, 1.8)
+                stallUntil = time + Double(random(0.6, 1.8))
             } else {
-                flutterUntil = time + random(0.8, 1.6)
+                flutterUntil = time + Double(random(0.8, 1.6))
             }
         }
         if time < stallUntil || flinch > 0.5 { rate *= 0.05 }
         if time < flutterUntil || flinch > 0.1 {
-            rate = rate * 2.6 + 1.2 * flinch
+            rate = rate * 2.6 + 1.2 * Double(flinch)
             amp *= 0.45
         }
-        // Held: a slow, warm heartbeat.
-        rate = rate * (1 - hold) + 0.45 * hold
+        rate = rate * Double(1 - hold) + 0.45 * Double(hold)
         rate *= stage.pulseRate * (1 - stage.planula)
         pulseRate = rate
-        pulseAmp += (amp - pulseAmp) * min(dt * 3, 1)
-        pulsePhase += dt * rate
+        pulseAmp += (amp - pulseAmp) * min(Double(dt) * 3, 1)
+        pulsePhase += Double(dt) * rate
         if pulsePhase >= 1 { pulsePhase -= pulsePhase.rounded(.down) }
-        // Quick contraction over the first 30% of the beat, slow relaxation after.
         let x = pulsePhase
-        let shape: Double
+        var shape: Double
         if x < 0.3 {
             let t = x / 0.3
             shape = t * t * (3 - 2 * t)
         } else {
             let t = (x - 0.3) / 0.7
             shape = (1 - t) * (1 - t) * (1 + 0.6 * t)
+            // The jelly overshoots a little as it springs open, then settles.
+            shape -= 0.14 * sin(.pi * min(t * 2.2, 1)) * exp(-2.5 * t)
         }
         lastContraction = contraction
-        contraction = shape * pulseAmp * (1 - stage.planula)
-        iridescence += dt * (0.12 + 0.5 * contraction + 0.3 * strokeLevel)
-        ciliaPhase += dt * (0.8 + 1.6 * p.arousal) * (sleeping ? 0.2 : 1)
-        spin += dt * (sleeping ? 0.01 : 0.04 + 0.08 * p.arousal)
+        contraction = Float(shape * pulseAmp * (1 - stage.planula))
+        iridescence += dt * (0.12 + 0.5 * max(contraction, 0) + 0.3 * strokeLevel)
+        ciliaPhase += dt * Float(0.8 + 1.6 * p.arousal) * (sleeping ? 0.2 : 1)
+        spin += dt * (sleeping ? 0.01 : Float(0.04 + 0.08 * p.arousal))
     }
 
-    // MARK: Forces, in scene units per second squared
+    // MARK: Forces
 
-    /// Each contraction pushes it along its apex; a planula glides on its cilia instead.
-    private func thrust(dt: Double) -> CGVector {
-        let squeeze = max(contraction - lastContraction, 0) / dt
-        let glide = stage.planula * 0.25
-        let k = 0.35 * squeeze + glide
-        return CGVector(dx: cos(heading) * k / sceneSize.width * adultRadius,
-                        dy: sin(heading) * k / sceneSize.height * adultRadius)
+    /// Each contraction is a jet along the axis; a planula glides on its cilia instead.
+    private func thrust(dt: Float) {
+        let squeeze = max(contraction - lastContraction, 0)
+        velocity += axis * (squeeze * 0.9 * bell.R + Float(stage.planula) * 0.25 * bell.R * dt)
     }
 
-    /// A gentle pull toward its goal, so it arrives even between pulses.
-    private func intentForce(state: CreatureState) -> CGVector {
-        guard time > hesitateUntil && state.activity != .sleep else {
-            // Resting or asleep it sinks very slowly between pulses.
-            return CGVector(dx: 0, dy: 0.004)
-        }
-        let k = 0.4 * (1 - 0.7 * hold)
-        return CGVector(dx: (target.x - position.x) * k, dy: (target.y - position.y) * k + 0.003)
+    /// A gentle pull toward its goal between pulses; resting, it sinks very slowly.
+    private func intentForce(state: CreatureState) -> SIMD3<Float> {
+        guard time > hesitateUntil && state.activity != .sleep else { return SIMD3<Float>(0, -0.04, 0) }
+        return (target - position) * 0.25 * (1 - 0.7 * hold) + SIMD3<Float>(0, -0.02, 0)
     }
 
-    /// The water: drag proportional to velocity, heavier while it is held.
-    private func dragForce() -> CGVector {
-        let k = 1.3 * (1 + 2 * hold)
-        return CGVector(dx: -velocity.dx * k, dy: -velocity.dy * k)
-    }
+    /// The water, heavier while held.
+    private func dragForce() -> SIMD3<Float> { -velocity * 1.4 * (1 + 2 * hold) }
 
-    private func integrate(force: CGVector, dt: Double) {
-        velocity.dx += force.dx * dt
-        velocity.dy += force.dy * dt
+    private func integrate(force: SIMD3<Float>, dt: Float) {
+        velocity += force * dt
         if flinch > 0 {
-            velocity.dx += random(-1, 1) * flinch * 0.5 * dt * 60 * 0.02
-            velocity.dy += random(-1, 1) * flinch * 0.5 * dt * 60 * 0.02
+            velocity += SIMD3<Float>(random(-1, 1), random(-1, 1), random(-1, 1)) * flinch * dt * 1.5
         }
-        let v = (velocity.dx * velocity.dx + velocity.dy * velocity.dy).squareRoot()
-        if v > 0.6 { velocity.dx *= 0.6 / v; velocity.dy *= 0.6 / v }
-        position.x = min(max(position.x + velocity.dx * dt, 0.12), 0.88)
-        position.y = min(max(position.y + velocity.dy * dt, 0.16), 0.8)
-        velocityPoints = CGVector(dx: velocity.dx * sceneSize.width, dy: velocity.dy * sceneSize.height)
+        let v = simd_length(velocity)
+        if v > 2.5 { velocity *= 2.5 / v }
+        position += velocity * dt
+        position = clampToBox(position)
+    }
+
+    private func clampToBox(_ p: SIMD3<Float>) -> SIMD3<Float> {
+        let b = Water.box
+        return SIMD3<Float>(min(max(p.x, -b.x), b.x), min(max(p.y, b.yLow), b.yHigh), min(max(p.z, b.zFar), b.zNear))
     }
 
     // MARK: Orientation
 
-    /// It steers by turning its bell: apex toward where it wants to go, mostly upright; toward the
-    /// finger when it attends, away from it when uneasy.
-    private func orient(dt: Double, state: CreatureState) {
+    /// It steers by turning its bell: mostly upright, apex toward where it goes; toward the finger
+    /// (and the person) when it attends; away and down when uneasy or hiding.
+    private func orient(dt: Float, state: CreatureState) {
         let p = state.pressures
         let sleeping = state.activity == .sleep
-        let W = sceneSize.width, H = sceneSize.height
-        let up = -Double.pi / 2
-        var want = up + 0.25 * sin(time * 0.19) + look.dx * 0.3
-        let tx = (target.x - position.x) * W, ty = (target.y - position.y) * H
-        if (tx * tx + ty * ty).squareRoot() > adultRadius * 0.6 && time > hesitateUntil && !sleeping {
-            want = atan2(ty, tx)
+        let up = SIMD3<Float>(0, 1, 0)
+        let toCam = simd_normalize(camera.eye - position)
+        var want = up + SIMD3<Float>(0.25 * Float(sin(time * 0.19)), 0, 0.15 * Float(sin(time * 0.13)))
+        let toTarget = target - position
+        if simd_length(toTarget) > bell.R * 0.6 && time > hesitateUntil && !sleeping {
+            want = up * 0.8 + simd_normalize(toTarget)
         }
-        var wantTilt = 0.15
+        let fleeing = p.unease > 0.45 || state.activity == .hide
         if let finger {
-            let dx = (finger.x - position.x) * W, dy = (finger.y - position.y) * H
-            let fleeing = p.unease > 0.45 || state.activity == .hide
-            if dx * dx + dy * dy > 100 && !(fingerOnBody && hold > 0.2) {
-                want = fleeing ? atan2(-dy, -dx) : atan2(dy, dx)
+            let d = fingerWorld(finger) - position
+            if simd_length(d) > 0.05 && !(fingerOnBody && hold > 0.2) {
+                let dn = simd_normalize(d)
+                want = fleeing ? up * 0.5 - dn - toCam * 0.4 : up * 0.6 + dn * 0.8 + toCam * 0.7
             }
-            wantTilt = fleeing ? -0.3 : 0.6
-        } else if state.activity == .approach {
-            wantTilt = 0.5
-        } else if state.activity == .watch {
-            wantTilt = 0.35
+        } else if state.activity == .hide {
+            want = up * 0.6 - toCam * 0.6
+        } else if state.activity == .approach || state.activity == .watch {
+            want += toCam * 0.5
         }
-        // Mostly upright: a bell turns far from vertical only to flee.
-        var dev = want - up
-        while dev > .pi { dev -= 2 * .pi }
-        while dev < -.pi { dev += 2 * .pi }
-        let limit = p.unease > 0.45 ? 2.2 : 1.15
-        want = up + min(max(dev, -limit), limit)
-        if sleeping {
-            want = up + 0.35 + 0.08 * sin(breathPhase)
-            wantTilt = 0.1
+        // The young star shows its face: a flat ephyra turns its top a little toward the person.
+        want += toCam * 1.6 * Float(stage.arms * (1 - stage.planula))
+        if sleeping { want = up + SIMD3<Float>(0.3, 0, 0.1) + SIMD3<Float>(0.05 * Float(sin(breathPhase)), 0, 0) }
+        want -= toCam * (Float(p.unease) * 0.3 + flinch * 0.6)
+        want = simd_normalize(want)
+        // Mostly upright: only fleeing turns it far from vertical.
+        let limit: Float = fleeing ? 2.2 : 1.1 + 0.4 * Float(stage.arms)
+        let ang = acos(min(max(simd_dot(want, up), -1), 1))
+        if ang > limit {
+            let side = simd_normalize(want - up * simd_dot(want, up) + SIMD3<Float>(1e-4, 0, 0))
+            want = up * cos(limit) + side * sin(limit)
         }
-        // The young star shows its face: a flat ephyra is seen from a little above.
-        wantTilt += 0.55 * stage.arms * (1 - stage.planula)
-        wantTilt -= p.unease * 0.5 + flinch * 0.6
-        var dh = want - heading
-        while dh > .pi { dh -= 2 * .pi }
-        while dh < -.pi { dh += 2 * .pi }
-        let turn = dh * min(dt * (sleeping ? 0.3 : 0.9 + 1.4 * p.arousal) * (1 - 0.6 * hold), 1)
-        heading += min(max(turn, -2 * dt), 2 * dt)
-        tilt += (max(min(wantTilt, 0.8), -0.6) - tilt) * min(dt * 1.4, 1)
+        let rate = min(dt * (sleeping ? 0.3 : Float(0.9 + 1.4 * p.arousal)) * (1 - 0.6 * hold), 1)
+        axis = simd_normalize(axis + (want - axis) * rate)
     }
 
     // MARK: Tentacles and oral arms
 
-    static let segments = 22
-    static let oralSegments = 16
+    static let segments = 26
+    static let oralSegments = 20
 
-    private func stepTentacles(dt: Double, state: CreatureState) {
+    /// A gentle water current: a few slow swirls, so nothing hangs dead still.
+    private func flow(_ p: SIMD3<Float>) -> SIMD3<Float> {
+        let t = Float(time)
+        return SIMD3<Float>(sin(p.y * 0.8 + t * 0.21), 0.4 * sin(p.z * 0.7 + t * 0.17), sin(p.x * 0.9 + t * 0.23)) * 0.06
+    }
+
+    private func stepChains(dt: Float, state: CreatureState) {
         let p = state.pressures
         let sleeping = state.activity == .sleep
-        let form = self.form
         let count = form?.tentacles ?? 8
-        let wantReach = (sleeping ? 0.75 : max(0.2, 1 - p.unease * 0.6 - flinch)) * stage.tentacles
-        reach += (wantReach - reach) * min(dt * (wantReach < reach ? 4 : 0.6), 1)
+        let wantReach = Float((sleeping ? 0.8 : max(0.25, 1 - p.unease * 0.6)) * stage.tentacles) - flinch * 0.3
+        reach += (max(wantReach, 0.02) - reach) * min(dt * (wantReach < reach ? 3 : 0.6), 1)
         let b = bell
-        let vmag = (velocityPoints.dx * velocityPoints.dx + velocityPoints.dy * velocityPoints.dy).squareRoot()
-        let swim = min(vmag / 40, 1)
-        // Behind the bell: away from the apex, on screen.
-        let back = CGVector(dx: -b.ct * b.ch, dy: -b.ct * b.sh)
-        let marginR = b.R * (1 - 0.26 * b.contraction)
-
-        let segLen = b.R * (form?.tentacleLength ?? 0.2) * max(reach, 0.02) * 0.9
+        let down = -axis
+        let seg = b.R * Float(form?.tentacleLength ?? 0.2) * max(reach, 0.02) * 0.6
         if tentacles.count != count {
-            tentacles = (0..<count).map { _ in Tentacle(anchor: center, count: Self.segments, spacing: segLen) }
+            tentacles = (0..<count).map { _ in Chain(anchor: position, count: Self.segments, spacing: seg) }
         }
-        let waveAmp = 90 * min(1, 0.16 / max(form?.tentacleLength ?? 0.16, 0.05))
         for k in 0..<count {
-            let lam = (Double(k) + 0.5) / Double(count) * 2 * .pi + spin * 0.0
-            let u = cos(lam) * marginR, v = sin(lam) * marginR
-            let anchor = b.project(across: u, depth: v, axis: b.cut)
-            // Out from the margin a little, then down behind the bell.
-            let out = CGVector(dx: anchor.x - b.origin.x, dy: anchor.y - b.origin.y)
-            let ol = max((out.dx * out.dx + out.dy * out.dy).squareRoot(), 1)
-            var rx = back.dx + out.dx / ol * 0.35, ry = back.dy + out.dy / ol * 0.35 + 0.2
-            let rl = max((rx * rx + ry * ry).squareRoot(), 0.001)
-            rx /= rl; ry /= rl
-            let phase = Double(k) * 1.7
-            let waveSpeed = 0.7 + p.arousal * 1.1
-            tentacles[k].step(
-                anchor: anchor, rest: CGVector(dx: rx, dy: ry), segLen: segLen, dt: dt, rootStiffness: 0.12,
-                force: { pt, fi in
-                    let wave = sin(self.time * waveSpeed - fi * 5 + phase) * fi
-                    let trail = 80 + 600 * swim
-                    let away = self.repulsion(pt)
-                    return CGVector(dx: trail * back.dx + wave * waveAmp * (-ry) + away.dx,
-                                    dy: 60 + trail * back.dy + wave * waveAmp * rx + away.dy)
-                },
-                outside: { pt in self.keepOutside(pt) })
+            let theta = (Float(k) + 0.5) / Float(count) * 2 * .pi
+            let m = b.margin(theta)
+            let anchor = b.toWorld(m)
+            let out = simd_normalize(b.basis * SIMD3<Float>(cos(theta), 0, sin(theta)))
+            let rest = simd_normalize(down + out * 0.35)
+            step(&tentacles[k], anchor: anchor, rest: rest, seg: seg, dt: dt, stiffness: 0.12,
+                 sink: 0.35, wave: 0.05 * Float(1 + p.arousal), phase: Float(k) * 1.7, collide: true)
         }
-
-        // Oral arms: four frilled ribbons from the centre of the bell's underside.
-        let oralLen = b.R * (form?.oralLength ?? 1.2) / Double(Self.oralSegments) * max(stage.oral, 0.02)
+        let oralSeg = b.R * Float(form?.oralLength ?? 1.2) / Float(Self.oralSegments) * max(Float(stage.oral), 0.02)
         if oralArms.count != 4 {
-            oralArms = (0..<4).map { _ in Tentacle(anchor: center, count: Self.oralSegments, spacing: oralLen) }
+            oralArms = (0..<4).map { _ in Chain(anchor: position, count: Self.oralSegments, spacing: oralSeg) }
         }
         for k in 0..<4 {
-            let lam = (Double(k) + 0.5) / 4 * 2 * .pi
-            let anchor = b.project(across: cos(lam) * b.R * 0.1, depth: sin(lam) * b.R * 0.1,
-                                   axis: b.cut + (b.innerH - b.cut) * 0.25)
-            let rx = back.dx, ry = back.dy
-            let phase = Double(k) * 2.1
-            oralArms[k].step(
-                anchor: anchor, rest: CGVector(dx: rx, dy: ry), segLen: oralLen, dt: dt, rootStiffness: 0.3,
-                force: { _, fi in
-                    let wave = sin(self.time * 0.6 - fi * 3 + phase) * fi
-                    let trail = 60 + 500 * swim
-                    return CGVector(dx: trail * back.dx + wave * 50 * (-ry), dy: 50 + trail * back.dy + wave * 50 * rx)
-                },
-                outside: { $0 })
+            let theta = (Float(k) + 0.5) / 4 * 2 * .pi
+            let local = SIMD3<Float>(cos(theta) * b.R * 0.08, b.cut + (b.innerH - b.cut) * 0.3, sin(theta) * b.R * 0.08)
+            let out = simd_normalize(b.basis * SIMD3<Float>(cos(theta), 0, sin(theta)))
+            step(&oralArms[k], anchor: b.toWorld(local), rest: simd_normalize(down + out * 0.12), seg: oralSeg, dt: dt,
+                 stiffness: 0.3, sink: 0.25, wave: 0.03, phase: Float(k) * 2.1, collide: false)
         }
     }
 
-    /// A soft push away from the dome for points near it, in points per second squared.
-    private func repulsion(_ pt: CGPoint) -> CGVector {
-        let f = bell.frame(pt)
-        let (d, above) = bell.dome(f.along, f.across)
-        guard above, d < 1.5, d > 1e-4 else { return .zero }
-        let o = bell.origin
-        let dx = pt.x - o.x, dy = pt.y - o.y
-        let l = max((dx * dx + dy * dy).squareRoot(), 1)
-        let k = 2400 * (1.5 - d) * (1.5 - d)
-        return CGVector(dx: dx / l * k, dy: dy / l * k)
-    }
-
-    /// Pushes a point out of the dome, so a tentacle never lies across the bell.
-    private func keepOutside(_ pt: CGPoint) -> CGPoint {
-        let f = bell.frame(pt)
-        let (d, above) = bell.dome(f.along, f.across)
-        let margin = 1.04
-        guard above, d < margin, d > 1e-4 else { return pt }
-        let o = bell.origin
-        let s = margin / d
-        return CGPoint(x: o.x + (pt.x - o.x) * s, y: o.y + (pt.y - o.y) * s)
+    /// One Verlet step: inertia, sinking against buoyancy, drag toward the water's flow, a travelling
+    /// wave, a stiff root, length constraints and collision with the bell.
+    private func step(_ c: inout Chain, anchor: SIMD3<Float>, rest: SIMD3<Float>, seg: Float, dt: Float,
+                      stiffness: Float, sink: Float, wave: Float, phase: Float, collide: Bool) {
+        let n = c.points.count
+        c.points[0] = anchor
+        let t = Float(time)
+        for i in 1..<n {
+            let fi = Float(i) / Float(n)
+            let v = (c.points[i] - c.previous[i]) / dt
+            c.previous[i] = c.points[i]
+            let w = sin(t * 1.1 - fi * 5 + phase) * fi * wave
+            let side = SIMD3<Float>(cos(phase), 0, sin(phase))
+            let a = SIMD3<Float>(0, -sink, 0) + (flow(c.points[i]) - v) * 2.6 + side * w * 20
+            c.points[i] += v * dt * 0.985 + a * dt * dt
+        }
+        for i in 1..<5 {
+            let w = stiffness * Float(5 - i) / 4
+            let r = anchor + rest * seg * Float(i)
+            c.points[i] += (r - c.points[i]) * w
+        }
+        let b = bell
+        for _ in 0..<5 {
+            c.points[0] = anchor
+            for i in 1..<n {
+                let d = c.points[i] - c.points[i - 1]
+                let l = max(simd_length(d), 1e-5)
+                let corr = d * ((l - seg) / l)
+                if i == 1 {
+                    c.points[i] -= corr
+                } else {
+                    c.points[i - 1] += corr * 0.5
+                    c.points[i] -= corr * 0.5
+                }
+            }
+            // Collision: keep marginal tentacles out of the bell's dome. Oral arms hang from inside it.
+            guard collide else { continue }
+            for i in 2..<n {
+                var o = b.toObject(c.points[i])
+                guard o.y > b.cut else { continue }
+                let e = SIMD3<Float>(o.x / (b.R * 1.04), o.y / (b.H * 1.04), o.z / (b.R * 1.04))
+                let d = simd_length(e)
+                if d < 1 && d > 1e-4 {
+                    o /= d
+                    c.points[i] = b.toWorld(o)
+                }
+            }
+        }
     }
 
     private func wanders(_ a: Activity) -> Bool {
@@ -781,96 +736,43 @@ final class BodyModel {
         }
     }
 
+    /// Targets in the water, in world units.
     private func pickTarget(for activity: Activity, state: CreatureState) {
         let p = position
+        func world(_ x: Float, _ y: Float, _ z: Float) -> SIMD3<Float> { clampToBox(SIMD3<Float>(x, y, z)) }
         switch activity {
         case .sleep:
             if let nest = state.traces.last(where: { $0.kind == .nest }) {
-                target = CGPoint(x: nest.x, y: nest.y - 0.08)
+                let nx = (Float(nest.x) - 0.5) * 3.6, nz = -3.5 + Float(nest.y) * 4.5
+                target = world(nx, -2.6, nz)
             } else {
-                target = CGPoint(x: min(max(p.x, 0.3), 0.7), y: 0.6)
+                target = world(min(max(p.x, -0.8), 0.8), -2.6, p.z)
             }
             dwellUntil = .infinity
         case .drift:
-            target = CGPoint(x: p.x + random(-0.08, 0.08), y: p.y + random(-0.06, 0.04))
-            dwellUntil = time + random(2, 6)
+            target = world(p.x + random(-0.4, 0.4), p.y + random(-0.3, 0.3), p.z + random(-0.3, 0.3))
+            dwellUntil = time + Double(random(2, 6))
         case .explore:
-            target = CGPoint(x: random(0.15, 0.85), y: random(0.22, 0.7))
-            dwellUntil = time + random(2.5, 7)
+            target = world(random(-1.3, 1.3), random(-2.2, 2.4), random(-1.8, 0.8))
+            dwellUntil = time + Double(random(2.5, 7))
         case .approach:
-            target = CGPoint(x: 0.5, y: 0.62)
+            target = world(0, -0.6, 0.9)
             dwellUntil = .infinity
         case .watch:
-            target = CGPoint(x: p.x + random(-0.05, 0.05), y: max(p.y, 0.45))
+            target = world(p.x * 0.6, max(p.y, -1), 0.4)
             dwellUntil = .infinity
         case .hide:
-            target = CGPoint(x: p.x < 0.5 ? 0.14 : 0.86, y: random(0.6, 0.75))
+            target = world(p.x < 0 ? -1.4 : 1.4, -2.8, -1.9)
             dwellUntil = .infinity
         case .play:
-            target = CGPoint(x: random(0.2, 0.8), y: random(0.25, 0.7))
-            dwellUntil = time + random(0.6, 1.6)
+            target = world(random(-1.2, 1.2), random(-1.8, 2), random(-1, 0.8))
+            dwellUntil = time + Double(random(0.6, 1.6))
         case .gather:
-            target = CGPoint(x: random(0.15, 0.85), y: random(0.5, 0.75))
-            dwellUntil = time + random(3, 8)
+            target = world(random(-1.3, 1.3), random(-2.8, -1.6), random(-1.6, 0.6))
+            dwellUntil = time + Double(random(3, 8))
         case .build:
-            target = CGPoint(x: p.x, y: max(p.y, 0.55))
+            target = world(p.x, min(p.y, -1.8), p.z)
             dwellUntil = .infinity
         }
     }
-}
-
-/// A tentacle or oral arm: a verlet chain of points in scene points, pinned at its root.
-struct Tentacle: Sendable {
-    private(set) var points: [CGPoint]
-    private var previous: [CGPoint]
-
-    init(anchor: CGPoint, count: Int, spacing: Double) {
-        points = (0..<count).map { CGPoint(x: anchor.x, y: anchor.y + Double($0) * spacing) }
-        previous = points
-    }
-
-    /// One step: inertia plus `force(point, fraction along)`, a stiff root along `rest`, length
-    /// constraints, and `outside` applied to every free point after each pass.
-    mutating func step(
-        anchor: CGPoint, rest: CGVector, segLen: Double, dt: Double, rootStiffness: Double,
-        force: (CGPoint, Double) -> CGVector, outside: (CGPoint) -> CGPoint
-    ) {
-        let n = points.count
-        points[0] = anchor
-        for i in 1..<n {
-            let fi = Double(i) / Double(n)
-            let vx = (points[i].x - previous[i].x) * 0.95
-            let vy = (points[i].y - previous[i].y) * 0.95
-            previous[i] = points[i]
-            let f = force(points[i], fi)
-            points[i].x += vx + f.dx * dt * dt
-            points[i].y += vy + f.dy * dt * dt
-        }
-        // The root is stiff: it leaves the margin along its rest direction.
-        for i in 1..<5 {
-            let w = rootStiffness * Double(5 - i) / 4
-            let r = CGPoint(x: anchor.x + rest.dx * segLen * Double(i), y: anchor.y + rest.dy * segLen * Double(i))
-            points[i].x += (r.x - points[i].x) * w
-            points[i].y += (r.y - points[i].y) * w
-        }
-        for _ in 0..<6 {
-            points[0] = anchor
-            for i in 1..<n {
-                let dx = points[i].x - points[i - 1].x, dy = points[i].y - points[i - 1].y
-                let d = max((dx * dx + dy * dy).squareRoot(), 0.001)
-                let corr = (d - segLen) / d
-                if i == 1 {
-                    points[i].x -= dx * corr; points[i].y -= dy * corr
-                } else {
-                    points[i - 1].x += dx * corr * 0.5; points[i - 1].y += dy * corr * 0.5
-                    points[i].x -= dx * corr * 0.5; points[i].y -= dy * corr * 0.5
-                }
-            }
-            for i in 1..<n { points[i] = outside(points[i]) }
-        }
-    }
-}
-
-extension CGVector {
-    static func + (l: CGVector, r: CGVector) -> CGVector { CGVector(dx: l.dx + r.dx, dy: l.dy + r.dy) }
 }
