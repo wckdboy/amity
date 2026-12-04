@@ -13,12 +13,13 @@ renders is the app code, not a copy. `main.swift` holds the scenes:
 
 | File | Shows |
 | --- | --- |
-| `<name>.png` | four states: newly hatched, awake with a finger near, asleep, another genome |
+| `<name>.png` | four states: adult awake, with a finger near, asleep, another genome |
 | `.close.png`, `.sleep.png` | close-ups at 3x |
 | `.strip.png` | motion, 0.4 s apart, a finger to the left from frame 4, then rough handling |
+| `.pulse.png` | one beat in eight frames: quick contraction, slow relaxation |
 | `.touch.png` | poke burst and drain-back, stroke, hold, hold release, shake |
-| `.genomes.png` | six genomes from different moments |
-| `.growth.png` | `maturity` 0.15, 0.45, 0.75, 1 |
+| `.genomes.png` | six adult genomes from different moments |
+| `.growth.png` | maturity 0 to 5: planula, ephyra, young medusa, medusa, elder |
 | `.egg.png` | the hatch screen's egg |
 
 The motion uses a seeded generator, so two runs give the same frames. `out/` and `.build/` are
