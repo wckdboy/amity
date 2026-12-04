@@ -16,6 +16,8 @@ struct PhrenApp: App {
                 .environment(expressive)
                 .preferredColorScheme(.dark)
                 .persistentSystemOverlays(.hidden)
+                // Immersive: no clock, battery or focus icons over the creature.
+                .statusBarHidden(true)
         }
         .onChange(of: phase, initial: true) { _, newPhase in
             store.phaseChanged(newPhase)
