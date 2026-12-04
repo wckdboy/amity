@@ -1,10 +1,10 @@
 import PhrenCore
 import SwiftUI
 
-/// Comb jelly. The world (deep water, marine snow, the things it made, its trailing tentacles,
-/// sparks of its light) is drawn under the body; the body is a Metal layer effect over it
-/// (`Creature.metal`): nearly invisible glass, defined by how it bends the world, with comb rows
-/// that break light into travelling rainbows.
+/// A jellyfish. The world (deep water, marine snow, the things it made, its trailing tentacles and
+/// oral arms, sparks of its light) is drawn under the body; the bell is a Metal layer effect over
+/// it (`Creature.metal`): nearly invisible glass, defined by how it bends the world, with
+/// iridescent canals, a glowing margin and the four gonads inside.
 ///
 /// Shared with the offscreen harness in `App/Snapshot`, so it must stay free of UIKit.
 @MainActor
@@ -13,11 +13,7 @@ enum World {
     static var shaders: ShaderLibrary = .default
 
     static func isOnBody(_ point: CGPoint, size: CGSize, life: Life, body: BodyModel) -> Bool {
-        let (a, c) = body.axes
-        let r = max(a, c) * 1.35
-        let dx = (point.x - body.position.x) * size.width
-        let dy = (point.y - body.position.y) * size.height
-        return dx * dx + dy * dy < r * r
+        body.touches(CGPoint(x: point.x * size.width, y: point.y * size.height), margin: 1.35)
     }
 
     static func hue(_ h: Double, s: Double, b: Double, a: Double = 1) -> Color {
@@ -43,11 +39,11 @@ enum World {
 
     // MARK: The scene
 
-    /// The whole scene for one frame: water, the drawn world, and the glass body over both.
+    /// The whole scene for one frame: the drawn world, and the glass body over it and the water.
     static func scene(size: CGSize, life: Life, body: BodyModel) -> some View {
         Canvas { ctx, sz in draw(in: &ctx, size: sz, life: life, body: body) }
             .frame(width: size.width, height: size.height)
-        .layerEffect(creature(size: size, life: life, body: body), maxSampleOffset: CGSize(width: 48, height: 48))
+            .layerEffect(creature(size: size, life: life, body: body), maxSampleOffset: CGSize(width: 48, height: 48))
     }
 
     // MARK: The body
@@ -61,63 +57,48 @@ enum World {
     static func parameters(size: CGSize, life: Life, body: BodyModel) -> [Float] {
         let g = life.genome.body
         let form = body.form ?? Form(g)
+        let stage = body.stage
         let s = life.state
         let p = s.pressures
-        let m = body.maturity
         let sleeping = s.activity == .sleep
         let hiding = s.activity == .hide
-        let shrink = (hiding ? 0.86 : 1) * (1 - 0.12 * p.unease)
-        let (a0, c0) = body.axes
-        let a = a0 * shrink, c = c0 * shrink
-        let breath = 1 + sin(body.breathPhase) * (sleeping ? 0.03 : 0.02)
+        let shrink = (hiding ? 0.88 : 1) * (1 - 0.08 * p.unease)
+        let b = body.bell
+        let breath = 1 + sin(body.breathPhase) * 0.012
         let sy = (1 - body.squash) * breath
         let sx = (1 + body.squash * 0.6) * (2 - breath)
         let h0 = rgb(g.hues[0], min(g.saturation + 0.15, 1), 1)
         let h1 = rgb(g.hues[1], min(g.saturation + 0.25, 1), 1)
         let h2 = rgb(g.hues[2], min(g.saturation + 0.2, 1), 1)
         let ripples = g.ripplePhases + Array(repeating: 0.0, count: max(0, 4 - g.ripplePhases.count))
-        let tau = body.tilt * 1.2
-        let ct = cos(tau), st = sin(tau)
         let tau2 = 2 * Double.pi
-
-        let light = (0.35 + 0.65 * p.arousal + 0.2 * p.curiosity) * (1 - 0.9 * (sleeping ? 1 : 0)) * (s.isNight ? 0.55 : 1)
-        let organGain = 3 * (0.25 + 0.6 * form.organGlow) * (0.4 + 0.9 * p.warmth) * (0.55 + 0.45 * p.valence)
-            * (1 - 0.45 * p.unease) * (sleeping ? 0.55 : 1) * (0.4 + 0.6 * m)
+        let light = (0.45 + 0.55 * p.arousal + 0.2 * p.curiosity) * (sleeping ? 0.35 : 1) * (s.isNight ? 0.7 : 1)
 
         var v: [Float] = []
-        v.reserveCapacity(96)
+        v.reserveCapacity(100)
         func put(_ xs: Double...) { for x in xs { v.append(Float(x)) } }
-        put(body.position.x * size.width, body.position.y * size.height, a, c, sx, sy, body.time)
+        put(body.position.x * size.width, body.position.y * size.height)
+        put(b.R * shrink, b.H * shrink, b.cut * shrink, b.innerR * shrink, b.innerH * shrink, b.shift * shrink)
+        put(sx, sy, body.time)
         v += [h0.0, h0.1, h0.2, h1.0, h1.1, h1.2, h2.0, h2.1, h2.2]
-        put(cos(body.heading), sin(body.heading), ct, st)
-        put(form.taper * m, form.flare * m, form.cleft * m, form.jiggle, ripples[1] * tau2, ripples[2] * tau2)
-        put(Double(form.rows), form.plates, form.plateWidth, form.rowStart, form.rowEnd)
-        put(body.spin + ripples[0] * tau2, body.combPhase, 1 + 1.7 * p.arousal, light, p.valence, p.unease, body.scatter)
-        put(sleeping ? 1 : 0, s.isNight ? 1 : 0, body.flinch, body.breathPhase, p.warmth, p.arousal, p.curiosity)
-        put(form.milk, organGain, form.organGlow)
-
-        // Organs, in body units (x, y over c; z over a), with how the view ray crosses them.
-        let us = 1 - 0.3 * p.unease
-        let organs: [(Double, Double, Double, Double, Double, Double)] = [
-            (0, form.pharynxWidth * 0.75 * us, 0, form.pharynxWidth * 1.45 * us, 0.62 - form.pharynxLength, form.pharynxLength),
-            (0, form.stomachSize * us, 0, form.stomachSize * 0.9 * us, form.stomachAt, form.stomachSize * 0.8),
-            (form.bulbOut, 0.09 * us, 0, 0.09, form.bulbAt, 0.3),
-            (0, 0.05, 0, 0.05, -0.9, 0.05),
-        ]
-        for (mx, sgx, my, sgy, mz, sgz) in organs {
-            let ky = ct / (c * sgy), kz = st / (a * sgz)
-            let invAlpha = 1 / (ky * ky + kz * kz)
-            put(mx, 1 / sgx, my, 1 / sgy, mz, 1 / sgz, ky, kz, invAlpha, (Double.pi * invAlpha).squareRoot() / c)
-        }
+        put(b.ch, b.sh, b.ct, b.st)
+        put(b.contraction, form.jiggle, ripples[1] * tau2, ripples[2] * tau2)
+        // An ephyra's rhopalia sit at its eight arm tips; the adult's notches follow the genome.
+        put(stage.arms, stage.web, stage.arms > 0.5 ? 8 : Double(form.scallops), form.scallopDepth * stage.dome)
+        put(Double(form.canals), form.branched ? 1 : 0, stage.canals, stage.margin)
+        put(stage.gonads, form.gonadShape, form.gonadSize)
+        put(body.iridescence + ripples[0], light, p.valence, p.unease, body.scatter, sleeping ? 1 : 0, s.isNight ? 1 : 0, body.flinch)
+        put(p.warmth, p.arousal, p.curiosity, form.organGlow, form.milk, stage.patina)
+        put(stage.planula, body.ciliaPhase, body.spin)
         put(body.burstAlong, body.burstAcross, body.burstAge, body.burstStrength, body.burstWarm)
         put(body.strokeAt, body.strokeLevel, body.strokePhase)
-        put(body.hold, body.holdPulse)
+        put(body.hold)
 
         // The water: gradient from the second hue, five drifting shafts of light from above.
         let dim = s.isNight ? 0.6 : 1.0
         let wh = g.hues[1]
-        for (sat, b) in [(0.55, 0.11 * dim), (0.6, 0.04 * dim), (0.5, 0.015 * dim), (0.2, 1.0)] {
-            let c = rgb(wh, sat, b)
+        for (sat, bb) in [(0.55, 0.11 * dim), (0.6, 0.04 * dim), (0.5, 0.015 * dim), (0.2, 1.0)] {
+            let c = rgb(wh, sat, bb)
             v += [c.0, c.1, c.2]
         }
         put(size.height)
@@ -129,7 +110,7 @@ enum World {
             let fi = Double(i)
             put((0.035 + 0.025 * sin(body.time * 0.21 + fi * 2.3)) * dim)
         }
-        put(m)
+        put(body.maturity)
         return v
     }
 
@@ -143,7 +124,7 @@ enum World {
         drawSnow(in: &ctx, size: size, time: body.time, dim: dim)
 
         // Its own light on the water around it, warm when it is warm.
-        let r = max(body.axes.a, body.axes.c)
+        let r = max(body.bell.R, body.bell.H)
         let center = CGPoint(x: body.position.x * size.width, y: body.position.y * size.height)
         let pool = (0.05 + 0.1 * g.glow) * (0.4 + s.pressures.warmth + 0.6 * body.hold)
         ctx.fill(
@@ -156,6 +137,7 @@ enum World {
             drawTrace(trace, in: &ctx, size: size, genome: life.genome, now: s.tick, time: body.time, dim: dim)
         }
 
+        drawOralArms(in: &ctx, life: life, body: body)
         drawTentacles(in: &ctx, life: life, body: body)
         drawSparks(in: &ctx, body: body)
     }
@@ -178,49 +160,90 @@ enum World {
         }
     }
 
-    /// The two tentacles: fine glass threads, fringed with tentilla that curl. The body model keeps
-    /// them outside the body's outline; they fade in from the sheath.
+    /// A smooth path through a chain of points, from index `from` to `to`.
+    static func chainPath(_ pts: [CGPoint], from: Int, to: Int) -> Path {
+        var path = Path()
+        guard to > from + 1 else { return path }
+        path.move(to: pts[from])
+        for i in from + 1..<to {
+            let mid = CGPoint(x: (pts[i].x + pts[i + 1].x) / 2, y: (pts[i].y + pts[i + 1].y) / 2)
+            path.addQuadCurve(to: mid, control: pts[i])
+        }
+        path.addLine(to: pts[to])
+        return path
+    }
+
+    /// The marginal tentacles: fine glass threads that fade toward their tips, each in a hue,
+    /// studded faintly with stinging cells.
     static func drawTentacles(in ctx: inout GraphicsContext, life: Life, body: BodyModel) {
         let g = life.genome.body
-        let p = life.state.pressures
-        let form = body.form ?? Form(g)
-        let r = body.radius
-        let m = body.maturity
-        guard m > 0.05 else { return }
+        let grown = body.stage.tentacles
+        guard grown > 0.03 else { return }
+        let n = body.tentacles.count
         for (k, tentacle) in body.tentacles.enumerated() {
             let pts = tentacle.points
             guard pts.count > 3 else { continue }
-            var line = Path()
-            line.move(to: pts[0])
-            for i in 1..<pts.count - 1 {
-                let mid = CGPoint(x: (pts[i].x + pts[i + 1].x) / 2, y: (pts[i].y + pts[i + 1].y) / 2)
-                line.addQuadCurve(to: mid, control: pts[i])
+            let tint = hue(g.hues[k % 2 == 0 ? 2 : 1], s: 0.35, b: 1, a: 1)
+            // Tentacles on the far side of the margin sit a little dimmer.
+            let lam = (Double(k) + 0.5) / Double(n) * 2 * .pi
+            let near = 0.75 + 0.25 * sin(lam)
+            let a = min(grown, 1) * near
+            let thirds = [0, pts.count / 3, 2 * pts.count / 3, pts.count - 1]
+            for j in 0..<3 {
+                let seg = chainPath(pts, from: thirds[j], to: thirds[j + 1])
+                let fade = 1 - Double(j) * 0.3
+                ctx.stroke(seg, with: .color(tint.opacity(0.07 * a * fade)), style: .init(lineWidth: 3.5 - Double(j), lineCap: .round))
+                ctx.stroke(seg, with: .color(.white.opacity(0.36 * a * fade)), style: .init(lineWidth: 0.7 - Double(j) * 0.15, lineCap: .round))
             }
-            var fringe = Path()
-            let curl = 0.6 + 1.6 * p.unease
-            for i in stride(from: 2, to: pts.count - 1, by: form.fringeEvery) {
-                let a = pts[i], b = pts[i + 1]
+            // Nematocyst beads: tiny points of light every few segments.
+            var beads = Path()
+            for i in stride(from: 3, to: pts.count, by: 3) {
+                beads.addEllipse(in: CGRect(x: pts[i].x - 0.7, y: pts[i].y - 0.7, width: 1.4, height: 1.4))
+            }
+            ctx.fill(beads, with: .color(tint.opacity(0.35 * a)))
+        }
+    }
+
+    /// The oral arms: long frilled ribbons, translucent, their edges curling.
+    static func drawOralArms(in ctx: inout GraphicsContext, life: Life, body: BodyModel) {
+        let g = life.genome.body
+        let grown = body.stage.oral
+        guard grown > 0.03 else { return }
+        let frill = body.form?.frill ?? 0.5
+        let R = body.bell.R
+        for (k, arm) in body.oralArms.enumerated() {
+            let pts = arm.points
+            let n = pts.count
+            guard n > 3 else { continue }
+            var left: [CGPoint] = [], right: [CGPoint] = []
+            var edgeL = Path(), edgeR = Path()
+            for i in 0..<n {
+                let a = pts[max(i - 1, 0)], b = pts[min(i + 1, n - 1)]
                 let dx = b.x - a.x, dy = b.y - a.y
-                let len = max((dx * dx + dy * dy).squareRoot(), 0.001)
-                let nx = -dy / len, ny = dx / len
-                let fi = Double(i) / Double(pts.count)
-                let side: Double = (i / form.fringeEvery) % 2 == 0 ? 1 : -1
-                let l = r * form.fringeLength * body.reach * (1 - fi * 0.55)
-                let sway = sin(body.time * 1.7 + Double(i) * 0.9 + Double(k) * 2)
-                let tip = CGPoint(x: a.x + nx * side * l + dx / len * l * 0.6 * (1 + 0.3 * sway),
-                                  y: a.y + ny * side * l + dy / len * l * 0.6 * (1 + 0.3 * sway))
-                let ctrl = CGPoint(x: a.x + nx * side * l * 0.9 - dx / len * l * 0.2 * curl,
-                                   y: a.y + ny * side * l * 0.9 - dy / len * l * 0.2 * curl)
-                fringe.move(to: a)
-                fringe.addQuadCurve(to: tip, control: ctrl)
+                let l = max((dx * dx + dy * dy).squareRoot(), 0.001)
+                let nx = -dy / l, ny = dx / l
+                let fi = Double(i) / Double(n - 1)
+                // Wide near the mouth, tapering; the frill ruffles each edge.
+                let width = R * 0.085 * (1 - 0.65 * fi) * (0.5 + 0.5 * grown) * (0.3 + 0.7 * min(Double(i) / 2, 1))
+                let ruffle = R * 0.045 * frill * sin(Double(i) * 0.9 + body.time * 1.1 + Double(k) * 1.9) * (0.3 + fi)
+                let ruffle2 = R * 0.045 * frill * sin(Double(i) * 1.1 - body.time * 0.9 + Double(k) * 0.7) * (0.3 + fi)
+                left.append(CGPoint(x: pts[i].x + nx * (width + ruffle), y: pts[i].y + ny * (width + ruffle)))
+                right.append(CGPoint(x: pts[i].x - nx * (width + ruffle2), y: pts[i].y - ny * (width + ruffle2)))
             }
-            let tint = hue(g.hues[(k + 1) % 3], s: 0.35, b: 1, a: 1)
-            // A soft halo from two wide faint strokes instead of a blur layer.
-            ctx.stroke(line, with: .color(tint.opacity(0.06 * m)), style: .init(lineWidth: 6, lineCap: .round))
-            ctx.stroke(line, with: .color(tint.opacity(0.14 * m)), style: .init(lineWidth: 2.6, lineCap: .round))
-            ctx.stroke(fringe, with: .color(tint.opacity(0.08 * m)), style: .init(lineWidth: 2, lineCap: .round))
-            ctx.stroke(fringe, with: .color(.white.opacity(0.15 * m)), style: .init(lineWidth: 0.4, lineCap: .round))
-            ctx.stroke(line, with: .color(.white.opacity(0.4 * m)), style: .init(lineWidth: 0.6, lineCap: .round))
+            var ribbon = Path()
+            ribbon.move(to: left[0])
+            for p in left.dropFirst() { ribbon.addLine(to: p) }
+            for p in right.reversed() { ribbon.addLine(to: p) }
+            ribbon.closeSubpath()
+            edgeL = chainPath(left, from: 0, to: n - 1)
+            edgeR = chainPath(right, from: 0, to: n - 1)
+            let tint = hue(g.hues[0], s: 0.3, b: 1, a: 1)
+            ctx.fill(ribbon, with: .color(tint.opacity(0.09 * grown)))
+            ctx.stroke(edgeL, with: .color(tint.opacity(0.22 * grown)), style: .init(lineWidth: 1.4, lineCap: .round))
+            ctx.stroke(edgeR, with: .color(tint.opacity(0.22 * grown)), style: .init(lineWidth: 1.4, lineCap: .round))
+            ctx.stroke(edgeL, with: .color(.white.opacity(0.28 * grown)), style: .init(lineWidth: 0.5, lineCap: .round))
+            ctx.stroke(edgeR, with: .color(.white.opacity(0.28 * grown)), style: .init(lineWidth: 0.5, lineCap: .round))
+            ctx.stroke(chainPath(pts, from: 0, to: n - 1), with: .color(tint.opacity(0.12 * grown)), style: .init(lineWidth: 0.8))
         }
     }
 
