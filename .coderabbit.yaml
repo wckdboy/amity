@@ -1,0 +1,38 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+early_access: false
+tone_instructions: "Be concise and evidence-focused. Prioritize determinism and identity breaks, data loss, privacy leaks, concurrency bugs and incorrect behavior. Avoid style-only comments."
+reviews:
+  profile: assertive
+  request_changes_workflow: true
+  allow_author_approval: false
+  high_level_summary: true
+  collapse_walkthrough: true
+  poem: false
+  auto_apply_labels: false
+  auto_assign_reviewers: false
+  auto_review:
+    enabled: true
+    auto_incremental_review: true
+    drafts: false
+    base_branches: ["^main$"]
+  path_filters:
+    - "!.agents/skills/**"
+    - "!.agents/references/**"
+    - "!.agents/lib/**"
+    - "!docs/spec-v0.1.md"
+  path_instructions:
+    - path: "PhrenCore/Sources/PhrenCore/Life/**"
+      instructions: "The life core is bound by the determinism contract in AGENTS.md. Flag any change to RulesV1 behavior (it is frozen; new behavior needs a new rule version), any use of exp/log/pow/trig, Date(), Calendar, TimeZone, Hasher, UUID() or system randomness, any dictionary in state that is hashed or encoded, and anything that lets absence (time away) lower trust. Events from outside must only enter through Event and be logged. Imagined thoughts may only reference existing memory IDs."
+    - path: "PhrenCore/Sources/PhrenCore/Origin/**"
+      instructions: "Genomes are frozen at birth and stored. A change to GenomeDerivation output must bump GenomeDerivation.version. Check the moment is reduced to derived signals only; no raw image or audio data."
+    - path: "PhrenCore/Sources/PhrenCore/Persistence/**"
+      instructions: "The creature file is a long-lived format a person's creature depends on. Any change to its shape needs a formatVersion bump, a decoder for the old format and fixture tests for both. Never let a failed read overwrite an existing creature."
+    - path: "PhrenCore/Tests/**"
+      instructions: "Golden fingerprints in RulesV1GoldenTests must never be updated to make a test pass. Flag loosened assertions or deleted tests."
+    - path: "App/**"
+      instructions: "SwiftUI app, Swift 6 strict concurrency. The body layer may use its own randomness but must never write creature state except through Store events. Check that raw camera images are never stored, files are written atomically with complete file protection, and nothing nags the user (no notifications asking them back, no streaks, no timers)."
+    - path: ".github/**"
+      instructions: "Public repository: only GitHub-hosted runners, actions pinned to full commit SHAs, read-only permissions, no pull_request_target, persist-credentials false, downloaded tools checksum-verified."
+chat:
+  auto_reply: false

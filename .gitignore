@@ -1,0 +1,11 @@
+.DS_Store
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcodeproj/
+*.xcworkspace/
+App/Phren/Info.plist
+.agents/evidence/
+.worktrees/
+.worktrees/
