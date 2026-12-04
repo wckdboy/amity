@@ -288,7 +288,8 @@ final class DreamKeeper {
         let now = Date()
         let seconds = lastObserved.map { now.timeIntervalSince($0) } ?? 0
         lastObserved = now
-        guard enabled, let store, let life = store.life, store.isPresent, !store.isBusy, !imagining else { return }
+        guard enabled, !imagining, let store, store.isPresent, !store.isBusy else { return }
+        guard let life: Life = store.life else { return }
         sample(life.state.pressures, at: now)
         // Once on opening, after a sleep while you were away: a dream remembered from last night,
         // recorded now (the log never goes back in time).
