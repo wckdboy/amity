@@ -1,0 +1,39 @@
+# XcodeGen source of truth for the app. `xcodegen generate` writes Phren.xcodeproj (not committed).
+name: Phren
+options:
+  bundleIdPrefix: cc.wckd.amity
+  deploymentTarget:
+    iOS: "26.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+packages:
+  PhrenCore:
+    path: ../PhrenCore
+targets:
+  Phren:
+    type: application
+    platform: iOS
+    sources: [Phren]
+    dependencies:
+      - package: PhrenCore
+    info:
+      path: Phren/Info.plist
+      properties:
+        CFBundleDisplayName: Phren
+        UILaunchScreen:
+          UIColorName: ""
+        UIStatusBarHidden: true
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        NSCameraUsageDescription: Phren hatches from one moment you show it. It keeps only the colors, never the picture.
+        ITSAppUsesNonExemptEncryption: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: cc.wckd.amity.phren
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
+        ENABLE_PREVIEWS: YES
