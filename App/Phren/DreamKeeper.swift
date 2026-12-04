@@ -152,12 +152,14 @@ enum Imagination {
                             p.valence, p.unease, p.warmth, p.arousal, p.fatigue, p.curiosity, c.trust, c.familiarity))
         lines.append("The last day: " + (c.day.isEmpty ? "quiet." : c.day.joined(separator: ", ") + "."))
         if !c.felt.isEmpty { lines.append("Moments that moved it: " + c.felt.joined(separator: ", ") + ".") }
-        let target = Int((c.mood.target * 10).rounded())
-        var tonight = "Today felt \(c.mood.word). Tonight's tone: about \(target) (from -10 to 10)."
-        if let lead = c.mood.lead(in: c.offered) {
-            tonight += " It should return to memory \(lead.id) (\(DreamWords.kind(lead.kind)))."
+        // A band and a few fitting memories, not one value and one memory: the model copies exact
+        // answers, and dreams would stop varying.
+        let band = c.mood.band
+        lines.append("Today felt \(c.mood.word). Tonight's tone: anywhere from \(band.low) to \(band.high).")
+        let fitting = c.mood.fitting(in: c.offered).map { "\($0.id) (\(DreamWords.kind($0.kind)))" }
+        if !fitting.isEmpty {
+            lines.append("Memories that fit today; use at least one: " + fitting.joined(separator: ", ") + ".")
         }
-        lines.append(tonight)
         if !c.recent.isEmpty {
             let r = c.recent.map { String(format: "%@ (tone %+.0f)", $0.shape.rawValue, $0.tone * 10) }
             lines.append("Its last dreams: " + r.joined(separator: ", ") + ".")

@@ -85,9 +85,12 @@ struct DreamMoodTests {
             LoggedEvent(tick: 100_060, event: .touch(Touch(.stroke, strength: 0.5))),
         ]
         let moments = DreamMoment.read(log, now: 100_100)
-        #expect(moments.map(\.kind) == [.shaken, .startled, .dropped, .praised, .stroked])
+        let kinds: [DreamMoment.Kind] = moments.map(\.kind)
+        let expected: [DreamMoment.Kind] = [.shaken, .startled, .dropped, .praised, .stroked]
+        #expect(kinds == expected)
         #expect(moments.first?.age == 100)
-        #expect(moments.filter { $0.feeling < 0 }.count == 3)
+        let rough: Int = moments.filter { $0.feeling < 0 }.count
+        #expect(rough == 3)
     }
 
     // MARK: A rough day
@@ -98,7 +101,9 @@ struct DreamMoodTests {
         #expect(mood.target <= -0.4, "target \(mood.target)")
         #expect(mood.isClear)
         #expect(mood.rough > mood.gentle)
-        #expect(mood.leans.allSatisfy { ["uneasy", "restless", "strange", "longing"].contains($0) })
+        let dark: Set<String> = ["uneasy", "restless", "strange", "longing"]
+        let leansDark: Bool = mood.leans.allSatisfy { dark.contains($0) }
+        #expect(leansDark)
     }
 
     @Test func aRoughDayOffersItsScaresAndLeadsWithOne() throws {
@@ -108,9 +113,16 @@ struct DreamMoodTests {
         #expect(scares.count >= 4)
         let offered = DreamMemory.offered(from: life.state, mood: mood)
         // The day's scares come before the old warm firsts.
-        #expect(offered.prefix(3).allSatisfy { scares.contains($0.id) })
+        let firstThree: Bool = offered.prefix(3).allSatisfy { scares.contains($0.id) }
+        #expect(firstThree)
         let lead = try #require(mood.lead(in: offered))
         #expect(scares.contains(lead.id))
+        // What the model is told: scares to choose from, and a band below zero.
+        let fitting = mood.fitting(in: offered)
+        let allScares: Bool = fitting.allSatisfy { scares.contains($0.id) }
+        #expect(fitting.count > 1)
+        #expect(allScares)
+        #expect(mood.band.high < 0)
     }
 
     @Test func aRoughDayBendsACheerfulModelDream() throws {
@@ -141,7 +153,8 @@ struct DreamMoodTests {
         for _ in 0..<300 {
             let p = try #require(RuleDreamer.dream(from: offered, mood: mood, using: &rng))
             #expect(p.tone < -0.15, "tone \(p.tone)")
-            #expect(p.memoryRefs.contains { scares.contains($0) })
+            let aboutAScare: Bool = p.memoryRefs.contains { scares.contains($0) }
+            #expect(aboutAScare)
             #expect(p.shape != .warmth)
             let dream = try #require(DreamCheck.validate(p, offered: offered, existing: existing))
             #expect(dream.thought.memoryRefs == p.memoryRefs)
@@ -184,7 +197,9 @@ struct DreamMoodTests {
         let steered = mood.steer(Self.troubled(offered), offered: offered, using: &rng)
         #expect(steered.tone > 0, "tone \(steered.tone)")
         #expect(steered.shape != .falling)
-        #expect(steered.memoryRefs.contains { id in offered.first { $0.id == id }.map { $0.motif.affect > 0 } ?? false })
+        let warmIDs: Set<Int64> = Set(offered.filter { $0.motif.affect > 0 }.map(\.id))
+        let aboutSomethingWarm: Bool = steered.memoryRefs.contains { warmIDs.contains($0) }
+        #expect(aboutSomethingWarm)
         for _ in 0..<300 {
             let p = try #require(RuleDreamer.dream(from: offered, mood: mood, using: &rng))
             #expect(p.tone > 0, "tone \(p.tone)")

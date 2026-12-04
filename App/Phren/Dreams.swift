@@ -341,16 +341,24 @@ struct DreamMood: Equatable, Sendable {
     /// same way.
     var isClear: Bool { certainty >= 0.35 && abs(target) >= 0.25 }
 
-    /// The offered memory that best fits tonight, if the day is clear: for a rough day, the most
-    /// fitting scare.
-    func lead(in offered: [DreamMemory]) -> DreamMemory? {
-        guard isClear else { return nil }
-        let fitting = offered.filter { $0.motif.affect * target > 0 }
-        return fitting.max { a, b in
-            let ra = relevance(of: a) + 0.1 * a.salience, rb = relevance(of: b) + 0.1 * b.salience
-            return ra != rb ? ra < rb : a.id > b.id
-        }
+    /// The tone band the model is given, in its -10...10 steps.
+    var band: (low: Int, high: Int) {
+        let low = Int((max(target - spread, -1) * 10).rounded())
+        let high = Int((min(target + spread, 1) * 10).rounded())
+        return (low, high)
     }
+
+    /// The offered memories that fit tonight best, if the day is clear: for a rough day, its
+    /// scares. Best first.
+    func fitting(in offered: [DreamMemory], limit: Int = 4) -> [DreamMemory] {
+        guard isClear else { return [] }
+        let scored = offered.filter { $0.motif.affect * target > 0 }.map { ($0, relevance(of: $0) + 0.1 * $0.salience) }
+        let ranked = scored.sorted { $0.1 != $1.1 ? $0.1 > $1.1 : $0.0.id < $1.0.id }
+        return ranked.prefix(limit).map(\.0)
+    }
+
+    /// The offered memory that best fits tonight, if the day is clear.
+    func lead(in offered: [DreamMemory]) -> DreamMemory? { fitting(in: offered, limit: 1).first }
 
     /// Bends a proposal (the model's or the rules') toward what happened: tone held near the
     /// target, a fitting memory among its references when it has none, and no warm glow for a
