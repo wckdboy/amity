@@ -89,8 +89,12 @@ extension RulesV2 {
     }
 
     /// Growth for a creature that already has a past: seeded from its age, and from how much life
-    /// it has had. A creature older than a day starts as at least a larva, so migrating never
-    /// sends it back to being a cell. A newborn starts at maturity 0.
+    /// it has had. A newborn starts at maturity 0.
+    ///
+    /// Migrating never takes away what it could already do. Under RulesV1 it could play, gather
+    /// and build from birth, so once it is old enough for a phase's time floor it starts at least
+    /// in that phase (juvenile from 5 days, larva from 18 hours), whatever the life gates say. The
+    /// gates still apply to growing further.
     static func seededGrowth(_ s: CreatureState, genome: Genome) -> Growth {
         let days = Double(s.tick) / 86_400
         var m: Double
@@ -111,13 +115,18 @@ extension RulesV2 {
         let history = M.clamp(0.5 * Double(lived) / 20 + 0.5 * s.bond.familiarity)
         let whole = Double(Int(m))
         m = whole + (m - whole) * (0.5 + 0.5 * history)
-        // Life (not time) may hold it back a phase, but never below a larva after its first day.
+        // Life (not time) may hold it back a phase...
         while m >= 2 {
             let p = Int(m)
             if lived >= experiencesNeeded[p] && care >= careNeeded[p] { break }
             m = Double(p) - 0.05
         }
-        if days >= 1 { m = max(m, 1) }
+        // ...but never below a phase whose time floor it has passed, so it keeps its abilities.
+        if s.tick >= phaseFloor[Phase.juvenile.rawValue] {
+            m = max(m, Double(Phase.juvenile.rawValue))
+        } else if s.tick >= phaseFloor[Phase.larva.rawValue] {
+            m = max(m, Double(Phase.larva.rawValue))
+        }
         var g = Growth(maturity: M.clamp(m, 0, 4.999), energy: 0.3, care: care)
         g.form = form(g, genome: genome, experiences: lived)
         return g

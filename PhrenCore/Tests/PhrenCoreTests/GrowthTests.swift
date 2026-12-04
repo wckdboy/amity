@@ -168,6 +168,47 @@ struct MigrationGrowthTests {
         #expect(life.state.growth!.maturity >= m)
     }
 
+    /// Migrating never takes away what it could do under RulesV1 (play, gather, build), however
+    /// little care it had: past the juvenile time floor it starts as at least a juvenile.
+    @Test func aNeglectedOldCreatureKeepsEveryAbilityWhenItMigrates() throws {
+        var life = Life.hatch(from: Scenario.dusk, rules: RulesV1.self)
+        try life.record(.sessionEnded, at: 60)
+        life.advance(to: 400 * Scenario.day)
+        try life.migrate(toRules: 2, at: life.state.tick)
+        let g = try #require(life.state.growth)
+        #expect(g.phase >= .juvenile, "\(g)")
+        for a in [Activity.play, .gather, .build] { #expect(RulesV2.can(a, at: g.phase)) }
+        // And it does them: a few days back with the person, it builds, plays and gathers.
+        try life.record(.sessionBegan, at: life.state.tick)
+        var seen = Set<Activity>()
+        var t = life.state.tick
+        for _ in 0..<(4 * 24 * 60) {
+            t += 60
+            life.advance(to: t)
+            seen.insert(life.state.activity)
+        }
+        #expect(seen.isSuperset(of: [.play, .gather, .build]), "\(seen)")
+    }
+
+    @Test func aCreatureOlderThanEighteenHoursMigratesAsALarva() throws {
+        var life = Life.hatch(from: Scenario.dusk, rules: RulesV1.self)
+        try life.record(.sessionEnded, at: 60)
+        life.advance(to: 20 * Scenario.hour)
+        try life.migrate(toRules: 2, at: life.state.tick)
+        #expect(life.state.growth?.phase == .larva)
+    }
+
+    @Test func perceivesAtATickLooksAheadWithoutChangingAnything() throws {
+        var cell = Life.hatch(from: Scenario.dusk)
+        try cell.record(.sessionEnded, at: 60)
+        let before = cell
+        // Two days on it will be a larva and hear; right now it is a cell and doesn't.
+        #expect(!cell.perceives(.sound))
+        #expect(cell.perceives(.sound, at: 2 * Scenario.day))
+        #expect(cell.state == before.state && cell.log == before.log)
+        try cell.record(.sensed(Sense(.sound, "music", level: 0.5)), at: 2 * Scenario.day)
+    }
+
     @Test func moreLifeSoFarSeedsFurtherGrowth() throws {
         var lived = try Scenario.raise(rules: RulesV1.self, days: 3)
         var idle = Life.hatch(from: Scenario.dusk, rules: RulesV1.self)
