@@ -40,6 +40,8 @@ final class RoomSession: NSObject {
     private var surfaceY: Float?
     private var lastRaycast: Double = 0
     private var clock: Double = 0
+    /// For the test probe: ambient light (lux-like), depth at the centre (m), tracking.
+    private(set) var diagnostics = "-"
 
     /// Starts the camera and world tracking, and lets the water pour out.
     func enter(device: MTLDevice) {
@@ -152,6 +154,7 @@ final class RoomSession: NSObject {
         }
         let light = frame.lightEstimate
         let intensity = Float(light?.ambientIntensity ?? 1000)
+        if TestMode.isOn { diagnostics = Self.describe(frame: frame, intensity: intensity) }
         let kelvin = Float(light?.ambientColorTemperature ?? 6500)
         let environment = nearestProbe(frame: frame, near: placed ? worldPosition(body) : eye + forward * 0.4)
         return RoomInput(
@@ -281,6 +284,27 @@ final class RoomSession: NSObject {
             if best == nil || d < best!.0 { best = (d, tex) }
         }
         return best?.1
+    }
+
+    /// Test mode: what the camera sees, in a few numbers.
+    private static func describe(frame: ARFrame, intensity: Float) -> String {
+        var centre: Float = -1
+        if let map = (frame.smoothedSceneDepth ?? frame.sceneDepth)?.depthMap {
+            CVPixelBufferLockBaseAddress(map, .readOnly)
+            if let base = CVPixelBufferGetBaseAddress(map) {
+                let w = CVPixelBufferGetWidth(map), h = CVPixelBufferGetHeight(map)
+                let row = base.advanced(by: (h / 2) * CVPixelBufferGetBytesPerRow(map)).assumingMemoryBound(to: Float32.self)
+                centre = row[w / 2]
+            }
+            CVPixelBufferUnlockBaseAddress(map, .readOnly)
+        }
+        let tracking: String
+        switch frame.camera.trackingState {
+        case .normal: tracking = "normal"
+        case .notAvailable: tracking = "none"
+        case .limited: tracking = "limited"
+        }
+        return String(format: "lux:%.0f,depth:%.2f,track:%@", intensity, centre, tracking)
     }
 
     /// Light of a colour temperature, relative to daylight (6500 K): warmer below, cooler above.

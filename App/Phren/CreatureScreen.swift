@@ -57,6 +57,9 @@ struct CreatureScreen: View {
                     // The front camera can't look out while the back one looks at the room.
                     room.onEntered = { senses.setCameraPaused(true) }
                     room.onLeft = { senses.setCameraPaused(false) }
+                    if TestMode.isOn && ProcessInfo.processInfo.arguments.contains("-PhrenTestAdult") {
+                        bodyModel.maturityOverride = 3.5
+                    }
                     if TestMode.isOn && ProcessInfo.processInfo.arguments.contains("-PhrenTestRoom") {
                         Task { @MainActor in
                             try? await Task.sleep(for: .seconds(3))
@@ -107,7 +110,8 @@ final class TouchReader {
             startDate = Date()
             travelled = 0
             startPoint = g.location
-            startedOnSurface = !startedOnBody && scene.y < 0.14
+            // The pool's surface: a strip near the top, below the system's own top-edge gestures.
+            startedOnSurface = !startedOnBody && scene.y > 0.06 && scene.y < 0.18
             if startedOnSurface {
                 inspectorTask = Task { [weak self] in
                     try? await Task.sleep(for: .seconds(0.9))

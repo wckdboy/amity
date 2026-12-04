@@ -134,7 +134,9 @@ fragment RoomOut roomBackgroundFragment(FullscreenOut in [[stage_in]], constant 
         float rip = 0.55 + 0.9 * caustic(p.xz * 0.9 + p.y * 0.3, R.splash.z);
         float dark = 1.0 - R.ambient.w;
         float3 splash = U.creatureColor.rgb * U.creatureLight.w * fall * lambert * rip;
-        c += splash * R.splash.x * (0.08 + 1.4 * dark * dark) * (lin3 * 0.6 + 0.05) * 5.0;
+        // A cell's light is a speck; an adult's a lamp: the pool grows with the bell's size.
+        float size = saturate(U.bellA.x);
+        c += splash * R.splash.x * (0.05 + 0.9 * dark * dark) * (lin3 * 0.6 + 0.02) * 3.0 * size * size;
 
         // Contact shadow: a soft darkening on the surface below it.
         float R0 = U.bellA.x;
