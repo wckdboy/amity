@@ -12,8 +12,8 @@ import PhrenCore
 struct DreamDraft {
     @Guide(description: "The ids of the memories this dream returns to, taken only from the list given", .count(1...3))
     var memoryIDs: [Int]
-    @Guide(description: "How the dream feels, from -1 (troubled) to 1 (warm)", .range(-1.0...1.0))
-    var tone: Double
+    @Guide(description: "How the dream feels, from -10 (frightened, troubled) through 0 to 10 (warm, safe)", .range(-10...10))
+    var tone: Int
     @Guide(description: "One symbol for the dream", .anyOf(DreamGlyph.allowed))
     var glyph: String
     @Guide(description: "How the dream moves")
@@ -33,6 +33,54 @@ enum DreamDraftShape {
         case .drifting: .drifting
         case .rain: .rain
         }
+    }
+}
+
+/// What the imagination is told: real memories and how it has been, as data. Built on the main
+/// thread from the creature's state and log; never stored.
+struct DreamContext: Sendable {
+    var offered: [DreamMemory]
+    var now: Int64
+    var pressures: Pressures
+    var trust: Double
+    var familiarity: Double
+    /// What happened in the last day, as short counts ("stroked 4", "shaken 2", "heard rain").
+    var day: [String]
+    /// The last few dreams: shape and tone.
+    var recent: [(shape: DreamShape, tone: Double)]
+    /// A lean for tonight, chosen by the app's own randomness, so dreams don't settle into one.
+    var lean: String
+
+    static let leans = ["tender", "restless", "strange", "longing", "playful", "uneasy", "peaceful", "curious"]
+
+    @MainActor
+    static func make(_ life: Life, records: [DreamRecord], lean: String) -> DreamContext {
+        let s = life.state
+        var touches: [Touch.Kind: Int] = [:]
+        var praise = 0
+        var sensed: [String] = []
+        for e in life.log.reversed() {
+            if e.tick < s.tick - 86_400 { break }
+            switch e.event {
+            case .touch(let t): touches[t.kind, default: 0] += 1
+            case .praise: praise += 1
+            case .sensed(let x) where !sensed.contains("\(x.channel.rawValue) \(x.kind)") && sensed.count < 6:
+                sensed.append("\(x.channel.rawValue) \(x.kind)")
+            default: break
+            }
+        }
+        var day: [String] = []
+        let words: [Touch.Kind: String] = [.poke: "poked", .stroke: "stroked", .hold: "held", .shake: "shaken roughly"]
+        for k in Touch.Kind.allCases { if let n = touches[k] { day.append("\(words[k] ?? "\(k)") \(n) times") } }
+        if praise > 0 { day.append("praised \(praise) times") }
+        day += sensed.map { "sensed \($0)" }
+        let recent = records.suffix(3).compactMap { r -> (DreamShape, Double)? in
+            guard let e = life.log.last(where: { $0.tick == r.tick }), case .imagined(let t) = e.event else { return nil }
+            return (r.shape, t.tone)
+        }
+        return DreamContext(
+            offered: DreamMemory.offered(from: s), now: s.tick, pressures: s.pressures, trust: s.bond.trust,
+            familiarity: s.bond.familiarity, day: day, recent: recent.map { (shape: $0.0, tone: $0.1) }, lean: lean)
     }
 }
 
@@ -59,37 +107,52 @@ enum Imagination {
     static let instructions = """
         You are the dreaming imagination of Phren, a small jellyfish-like creature with no words. \
         While it sleeps, choose which of its real memories it dreams about, how the dream feels, one \
-        symbol for it and how it moves. Use only memory ids from the list. Strong memories and firsts \
-        come back more often, but a quiet one can surface too. Scares can make troubled dreams; \
-        closeness makes warm ones.
+        symbol for it, and how it moves. Use only memory ids from the list.
+        Strong memories and firsts come back more often, but a quiet one can surface too.
+        Tone: let it follow what the memories were and how it has been. Scares, being shaken and unease \
+        make troubled dreams (below 0); being held, stroked, praised, reunions and warmth make warm ones \
+        (above 0). Use the whole range; a dream is rarely exactly 0.
+        Shapes: returning (going back to a moment again), falling (sinking, losing hold), warmth \
+        (being close, glowing), chase (something quick, pursuing or fleeing), drifting (slow, floating), \
+        rain (many small things falling softly). Vary the shape from night to night: avoid the shapes \
+        of its last dreams unless they truly fit better.
         """
 
-    /// The context the model sees: real memories as data, and how it fell asleep.
-    static func prompt(_ offered: [DreamMemory], now: Int64, pressures p: Pressures) -> String {
+    /// The context the model sees, as plain data.
+    static func prompt(_ c: DreamContext) -> String {
         var lines = ["Memories (id: kind, how long ago, strength):"]
-        for m in offered {
+        for m in c.offered {
             let kept = m.pinned ? ", kept" : ""
             lines.append(String(format: "%lld: %@, %@ ago, %.2f%@", m.id, DreamWords.kind(m.kind),
-                                DreamWords.ago(now - m.tick), m.salience, kept))
+                                DreamWords.ago(c.now - m.tick), m.salience, kept))
         }
-        lines.append(String(format: "Asleep feeling: valence %.2f, unease %.2f, warmth %.2f.",
-                            p.valence, p.unease, p.warmth))
+        let p = c.pressures
+        lines.append(String(format: "How it has been (0 to 1): valence %.2f, unease %.2f, warmth %.2f, arousal %.2f, "
+                            + "fatigue %.2f, curiosity %.2f. Trust %.2f, familiarity %.2f.",
+                            p.valence, p.unease, p.warmth, p.arousal, p.fatigue, p.curiosity, c.trust, c.familiarity))
+        lines.append("The last day: " + (c.day.isEmpty ? "quiet." : c.day.joined(separator: ", ") + "."))
+        if !c.recent.isEmpty {
+            let r = c.recent.map { String(format: "%@ (tone %+.0f)", $0.shape.rawValue, $0.tone * 10) }
+            lines.append("Its last dreams: " + r.joined(separator: ", ") + ".")
+        }
+        lines.append("Tonight it leans \(c.lean).")
         return lines.joined(separator: "\n")
     }
 
     /// Asks the on-device model for a dream. Nil when the model isn't available or fails; the
     /// caller falls back to the rule-based dreamer. Runs wherever it is called; call it off main.
-    static func propose(_ offered: [DreamMemory], now: Int64, pressures: Pressures) async -> DreamProposal? {
-        guard !offered.isEmpty, SystemLanguageModel.default.availability == .available else { return nil }
+    static func propose(_ c: DreamContext) async -> DreamProposal? {
+        guard !c.offered.isEmpty, SystemLanguageModel.default.availability == .available else { return nil }
         do {
             let session = LanguageModelSession(model: .default, instructions: instructions)
             let response = try await session.respond(
-                to: prompt(offered, now: now, pressures: pressures), generating: DreamDraft.self,
-                options: GenerationOptions(temperature: 0.9, maximumResponseTokens: 160))
+                to: prompt(c), generating: DreamDraft.self,
+                options: GenerationOptions(samplingMode: .random(probabilityThreshold: 0.9), temperature: 1.0,
+                                           maximumResponseTokens: 160))
             let d = response.content
             return DreamProposal(
-                memoryRefs: d.memoryIDs.map(Int64.init), tone: d.tone, glyph: d.glyph, shape: d.shape.shape,
-                source: .model)
+                memoryRefs: d.memoryIDs.map(Int64.init), tone: Double(d.tone) / 10, glyph: d.glyph,
+                shape: d.shape.shape, source: .model)
         } catch {
             // The kind of failure only; never what was asked or answered.
             log.error("dream generation failed: \(String(describing: type(of: error)), privacy: .public)")
@@ -214,13 +277,13 @@ final class DreamKeeper {
     /// Asks the model (off the main thread), falls back to the rules, validates, records.
     private func imagine(requireSleep: Bool) {
         guard let store, let life = store.life, !imagining else { return }
-        let offered = DreamMemory.offered(from: life.state)
+        let context = DreamContext.make(life, records: records, lean: DreamContext.leans.randomElement(using: &rng) ?? "")
+        let offered = context.offered
         guard !offered.isEmpty else { return }
         imagining = true
-        let tick = life.state.tick, pressures = life.state.pressures
         Task {
             let proposed = await Task.detached(priority: .utility) {
-                await Imagination.propose(offered, now: tick, pressures: pressures)
+                await Imagination.propose(context)
             }.value
             self.finish(proposed, offered: offered, requireSleep: requireSleep)
         }
