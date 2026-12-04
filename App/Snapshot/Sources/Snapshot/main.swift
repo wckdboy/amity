@@ -385,6 +385,68 @@ MainActor.assumeIsolated {
     }
     sheet(worldShots, scale: 0.35, to: out(".world"))
 
+    // Day and night: the same creature at noon and in a dark room (the world's light staged on a
+    // copy of the state), wide and close.
+    var dayNight: [CGImage] = []
+    for light in [0.95, 0.04] {
+        for framing: Float in [0, 0.8] {
+            let s = Sim(summer, seed: 3, framing: framing)
+            if var w = s.state.world { w.light = light; s.state.world = w }
+            s.run(5)
+            dayNight.append(shot(o, s, square: framing > 0))
+        }
+    }
+    sheet([dayNight[0], dayNight[2]], scale: 0.35, to: out(".daynight"))
+    sheet([dayNight[1], dayNight[3]], scale: 0.5, to: out(".daynight.close"))
+
+    // Camera choreography: the wide shot over 50 seconds of an adult's day, one frame every 10 s.
+    let cam = Sim(awakeLife, seed: 17); cam.run(2)
+    var camFrames: [CGImage] = []
+    for _ in 0..<6 {
+        camFrames.append(shot(o, cam))
+        cam.run(10)
+    }
+    sheet(camFrames, scale: 0.22, to: out(".camera"))
+
+    // Wake and ripples: a pulse pushing the snow behind it, the surface rippling above, the
+    // caustics bending on the sand. Close frames across two beats, then a wide frame of the surface.
+    let wk = Sim(summer, seed: 4, framing: 0.55); wk.run(4)
+    var wakeFrames: [CGImage] = []
+    while wk.body.pulsePhase > 0.05 { wk.run(1.0 / 60) }
+    let beatT = 1 / max(wk.body.pulseRate, 0.1)
+    for _ in 0..<6 {
+        wakeFrames.append(shot(o, wk, square: true))
+        wk.run(beatT / 3)
+    }
+    sheet(wakeFrames, scale: 0.3, to: out(".wake"))
+    let rp = Sim(summer, seed: 4); rp.run(3)
+    rp.body.finger = rp.onBody(0, 0); rp.body.react(to: .poke); rp.body.finger = nil
+    rp.run(0.8)
+    let rippleA = shot(o, rp)
+    rp.run(1.5)
+    sheet([rippleA, shot(o, rp)], scale: 0.35, to: out(".ripple"))
+
+    // Every kind of flora, lush, on one seabed.
+    let fl = Sim(summer, seed: 6)
+    if var w = fl.state.world {
+        let kinds: [PhrenCore.World.Flora] = [.algae, .moss, .plankton, .reef, .bloom, .lace]
+        for i in w.patches.indices {
+            w.patches[i].kind = kinds[i % kinds.count]
+            w.patches[i].biomass = 0.85
+            w.patches[i].pressure = 0
+            w.patches[i].substrate = 0.5
+            w.patches[i].x = 0.1 + 0.8 * Double(i) / 5
+            w.patches[i].y = 0.7 + 0.1 * Double(i % 2)
+        }
+        fl.state.world = w
+    }
+    fl.run(4)
+    var floraShots = [shot(o, fl)]
+    if var w = fl.state.world { w.light = 0.04; fl.state.world = w }
+    fl.run(1)
+    floraShots.append(shot(o, fl))
+    sheet(floraShots, scale: 0.35, to: out(".flora"))
+
     // Tilt: the phone level, tipped right, held, tipped back and left, then shaken.
     let tl = Sim(summer, seed: 9, framing: 0.3); tl.run(3)
     var tilts: [CGImage] = []
