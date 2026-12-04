@@ -13,15 +13,30 @@ public protocol LifeRules {
 
     /// Applies an outside event at the current tick.
     static func apply(_ event: Event, to s: inout CreatureState, genome: Genome)
+
+    /// Why these rules would refuse `event` in state `s`, already advanced to the event's tick, or
+    /// nil to accept it. A refused event is never logged, and if one is found in a log it is
+    /// skipped on replay exactly as if it had never been recorded.
+    static func refusal(of event: Event, in s: CreatureState) -> LifeError?
+}
+
+extension LifeRules {
+    /// Default for rule sets that don't say: refuse senses, accept everything else. RulesV1 and
+    /// RulesV2 implement their own, so changing this changes neither.
+    public static func refusal(of event: Event, in s: CreatureState) -> LifeError? {
+        if case .sensed = event { return .sensesNotSupported(ruleVersion: version) }
+        return nil
+    }
 }
 
 public enum Rules {
     /// The version new Phrens are born under.
-    public static let current = RulesV1.version
+    public static let current = RulesV2.version
 
     public static func forVersion(_ version: Int) throws -> any LifeRules.Type {
         switch version {
         case RulesV1.version: return RulesV1.self
+        case RulesV2.version: return RulesV2.self
         default: throw LifeError.unknownRuleVersion(version)
         }
     }

@@ -25,18 +25,20 @@ struct DeterminismTests {
         #expect(genome.body.hues[1] == 0.62)
     }
 
-    @Test func replayReproducesLiveLifeExactly() throws {
-        let life = try Scenario.live()
+    @Test(arguments: [1, 2]) func replayReproducesLiveLifeExactly(version: Int) throws {
+        let rules = try Rules.forVersion(version)
+        let life = try Scenario.live(rules: rules)
         #expect(try life.verifyReplay())
     }
 
-    @Test func advancingInPiecesEqualsAdvancingAtOnce() throws {
+    @Test(arguments: [1, 2]) func advancingInPiecesEqualsAdvancingAtOnce(version: Int) throws {
+        let rules = try Rules.forVersion(version)
         // Covers awake time, a long absence into hibernation, and hour-aligned hibernation steps.
-        var once = Life.hatch(from: Scenario.dusk)
+        var once = Life.hatch(from: Scenario.dusk, rules: rules)
         try once.record(.sessionEnded, at: 100)
         once.advance(to: 5 * Scenario.day + 1234)
 
-        var pieces = Life.hatch(from: Scenario.dusk)
+        var pieces = Life.hatch(from: Scenario.dusk, rules: rules)
         try pieces.record(.sessionEnded, at: 100)
         var t: Int64 = 100
         var stride: Int64 = 1
@@ -49,8 +51,9 @@ struct DeterminismTests {
         #expect(once.state == pieces.state)
     }
 
-    @Test func snapshotRebuildEqualsFullReplay() throws {
-        var life = Life.hatch(from: Scenario.dusk)
+    @Test(arguments: [1, 2]) func snapshotRebuildEqualsFullReplay(version: Int) throws {
+        let rules = try Rules.forVersion(version)
+        var life = Life.hatch(from: Scenario.dusk, rules: rules)
         try life.record(.touch(Touch(.stroke)), at: 60)
         try life.record(.sessionEnded, at: 600)
         let snapshot = life.snapshot()
@@ -67,8 +70,9 @@ struct DeterminismTests {
         #expect(fromBirth.state == life.state)
     }
 
-    @Test func eventsDuringHibernationTakeEffectAtTheirTick() throws {
-        var life = Life.hatch(from: Scenario.dusk)
+    @Test(arguments: [1, 2]) func eventsDuringHibernationTakeEffectAtTheirTick(version: Int) throws {
+        let rules = try Rules.forVersion(version)
+        var life = Life.hatch(from: Scenario.dusk, rules: rules)
         try life.record(.sessionEnded, at: 60)
         let together = life.state.bond.secondsTogether
         let returnTick = 5 * Scenario.day + 1799  // mid-hour, while hibernating
@@ -81,9 +85,10 @@ struct DeterminismTests {
         #expect(try life.verifyReplay())
     }
 
-    @Test(arguments: [-1, 99])
-    func inconsistentSnapshotsAreIgnoredAndRebuiltFromTheLog(logCount: Int) throws {
-        let life = try Scenario.live(end: 3 * Scenario.day)
+    @Test(arguments: [1, 2], [-1, 99])
+    func inconsistentSnapshotsAreIgnoredAndRebuiltFromTheLog(version: Int, logCount: Int) throws {
+        let rules = try Rules.forVersion(version)
+        let life = try Scenario.live(end: 3 * Scenario.day, rules: rules)
         var bad = life.snapshot()
         bad.logCount = logCount
         let rebuilt = try Life(
@@ -96,8 +101,9 @@ struct DeterminismTests {
         #expect(rebuilt.state == expected.state)
     }
 
-    @Test func snapshotWithMissingHabitsIsIgnored() throws {
-        let life = try Scenario.live(end: 3 * Scenario.day)
+    @Test(arguments: [1, 2]) func snapshotWithMissingHabitsIsIgnored(version: Int) throws {
+        let rules = try Rules.forVersion(version)
+        let life = try Scenario.live(end: 3 * Scenario.day, rules: rules)
         var bad = life.snapshot()
         bad.state.habits = []
         let rebuilt = try Life(
@@ -106,8 +112,9 @@ struct DeterminismTests {
         #expect(rebuilt.state.habits.count == Activity.allCases.count)
     }
 
-    @Test func creatureFileRoundTripsExactly() throws {
-        let life = try Scenario.live()
+    @Test(arguments: [1, 2]) func creatureFileRoundTripsExactly(version: Int) throws {
+        let rules = try Rules.forVersion(version)
+        let life = try Scenario.live(rules: rules)
         let data = try CreatureFile(life).encoded()
         let restored = try CreatureFile.decode(data).life()
         #expect(restored.state == life.state)
@@ -132,8 +139,9 @@ struct DeterminismTests {
         }
     }
 
-    @Test func eventsNeverGoBackInTime() throws {
-        var life = Life.hatch(from: Scenario.dusk)
+    @Test(arguments: [1, 2]) func eventsNeverGoBackInTime(version: Int) throws {
+        let rules = try Rules.forVersion(version)
+        var life = Life.hatch(from: Scenario.dusk, rules: rules)
         life.advance(to: 500)
         let logged = try life.record(.touch(Touch(.stroke)), at: 200)
         #expect(logged.tick == 500)
