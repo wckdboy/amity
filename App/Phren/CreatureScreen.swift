@@ -12,10 +12,9 @@ struct CreatureScreen: View {
         GeometryReader { geo in
             if let life = store.life {
                 TimelineView(.animation) { timeline in
+                    let _ = bodyModel.sceneSize = geo.size
                     let _ = bodyModel.update(to: timeline.date, state: life.state, genome: life.genome)
-                    Canvas { ctx, size in
-                        World.draw(in: &ctx, size: size, life: life, body: bodyModel)
-                    }
+                    World.scene(size: geo.size, life: life, body: bodyModel)
                 }
                 .ignoresSafeArea()
                 .contentShape(Rectangle())
