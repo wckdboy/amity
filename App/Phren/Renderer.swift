@@ -45,7 +45,8 @@ final class Renderer {
     private var ribbonBuffers: [MTLBuffer] = []
     private var sparkBuffers: [MTLBuffer] = []
     private var objectBuffers: [MTLBuffer] = []
-    private static let maxRibbonVertices = 12288
+    private static let maxRibbonVertices = 20000
+    private static let maxRibbonIndices = 60000
     private static let maxSparks = 1024
     private static let maxObjects = 256
 
@@ -66,8 +67,10 @@ final class Renderer {
     let timing = GPUTiming()
 
     // Per-frame scratch, reused so a frame allocates nothing.
-    private var ribbonDraws: [(start: Int, count: Int)] = []
     private var smooth: [SIMD3<Float>] = []
+    private var scratch: [SIMD3<Float>] = []
+    private var glow: [GlowPoint] = []
+    private var ribbonIndexBuffers: [MTLBuffer] = []
 
     init(device: MTLDevice, library: MTLLibrary, outputFormat: MTLPixelFormat) throws {
         self.device = device
@@ -145,10 +148,13 @@ final class Renderer {
                   let s = device.makeBuffer(length: MemoryLayout<SparkInstance>.stride * Self.maxSparks, options: .storageModeShared),
                   let o = device.makeBuffer(length: MemoryLayout<ObjectInstance>.stride * Self.maxObjects, options: .storageModeShared)
             else { throw RendererError.setup("frame buffers") }
-            ribbonBuffers.append(r); sparkBuffers.append(s); objectBuffers.append(o)
+            guard let ri = device.makeBuffer(length: MemoryLayout<UInt32>.stride * Self.maxRibbonIndices, options: .storageModeShared)
+            else { throw RendererError.setup("ribbon indices") }
+            ribbonBuffers.append(r); sparkBuffers.append(s); objectBuffers.append(o); ribbonIndexBuffers.append(ri)
         }
-        ribbonDraws.reserveCapacity(64)
         smooth.reserveCapacity(256)
+        scratch.reserveCapacity(64)
+        glow.reserveCapacity(Self.maxSparks)
     }
 
     private enum Blend { case none, additive, over }
@@ -159,7 +165,7 @@ final class Renderer {
 
     /// Encodes one frame into `commandBuffer`, ending in `output` (a drawable or offscreen texture).
     /// Waits if three frames are already in flight.
-    func encode(_ commandBuffer: MTLCommandBuffer, life: Life, body: BodyModel, output: MTLTexture) {
+    func encode(_ commandBuffer: MTLCommandBuffer, state: CreatureState, genome: Genome, body: BodyModel, output: MTLTexture) {
         frameSemaphore.wait()
         let sem = frameSemaphore
         let timing = self.timing
@@ -172,10 +178,11 @@ final class Renderer {
         guard let scene = targets.scene, let depth = targets.depth, let msaaColor = targets.msaaColor,
               let msaaDepth = targets.msaaDepth, let jelly = targets.jelly, let ldr = targets.ldr else { return }
 
-        var U = uniforms(life: life, body: body)
-        let ribbonCount = fillRibbons(body: body, buffer: ribbonBuffers[frameIndex])
-        let sparkCount = fillSparks(life: life, body: body, buffer: sparkBuffers[frameIndex])
-        let objectCount = fillObjects(life: life, buffer: objectBuffers[frameIndex])
+        var U = uniforms(state: state, genome: genome, body: body)
+        let ribbonIndexCount = fillRibbons(state: state, genome: genome, body: body, vertices: ribbonBuffers[frameIndex],
+                                           indices: ribbonIndexBuffers[frameIndex])
+        let sparkCount = fillSparks(state: state, body: body, buffer: sparkBuffers[frameIndex])
+        let objectCount = fillObjects(state: state, genome: genome, buffer: objectBuffers[frameIndex])
         let uSize = MemoryLayout<FrameUniforms>.stride
         let planulaWeight = Float(body.stage.planula)
 
@@ -218,13 +225,15 @@ final class Renderer {
             e.setVertexBytes(&U, length: uSize, index: 0)
             e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: 900)
 
-            if ribbonCount > 0 {
+            if ribbonIndexCount > 0 {
+                // Flora, oral arms and tentacles: one indexed draw.
                 e.setRenderPipelineState(ribbons)
                 e.setDepthStencilState(lessWrite)
                 e.setVertexBuffer(ribbonBuffers[frameIndex], offset: 0, index: 0)
                 e.setVertexBytes(&U, length: uSize, index: 1)
                 e.setFragmentBytes(&U, length: uSize, index: 0)
-                for d in ribbonDraws { e.drawPrimitives(type: .triangleStrip, vertexStart: d.start, vertexCount: d.count) }
+                e.drawIndexedPrimitives(type: .triangle, indexCount: ribbonIndexCount, indexType: .uint32,
+                                        indexBuffer: ribbonIndexBuffers[frameIndex], indexBufferOffset: 0)
             }
 
             if planulaWeight < 1 {
@@ -421,9 +430,9 @@ final class Renderer {
 
     // MARK: Per-frame data
 
-    private func uniforms(life: Life, body: BodyModel) -> FrameUniforms {
-        let g = life.genome.body
-        let s = life.state
+    private func uniforms(state: CreatureState, genome: Genome, body: BodyModel) -> FrameUniforms {
+        let g = genome.body
+        let s = state
         let p = s.pressures
         let form = body.form ?? Form(g)
         let stage = body.stage
@@ -440,14 +449,33 @@ final class Renderer {
         U.camPos = cam.eye.w(Float(body.time))
         let w = Float(targets.width), h = Float(targets.height)
         U.screen = SIMD4<Float>(w, h, 1 / w, 1 / h)
-        U.lightDir = simd_normalize(SIMD3<Float>(0.25, 1, 0.15)).w(night ? 0.45 : 1)
-        let dim: Double = night ? 0.55 : 1
+        // Its world (RulesV2): light sets the shafts and exposure, clarity the fog, nutrients a
+        // green tint, the season the water's temperature colour, and a long winter clear cold water.
+        // RulesV1 creatures have no world and keep a fixed, neutral one.
+        let world = s.world
+        let wLight = world.map { Float($0.light) } ?? (night ? 0.3 : 0.8)
+        let clarity = world.map { Float($0.water.clarity) } ?? 0.6
+        let nutrients = world.map { Float($0.water.nutrients) } ?? 0.3
+        let season = world.map { Float($0.season) } ?? 0.5
+        let winter = world.map { Float($0.winter) } ?? 0
+        let ripple = world.map { Float($0.water.ripple) } ?? 0
+        U.lightDir = simd_normalize(SIMD3<Float>(0.25, 1, 0.15)).w(0.25 + 1.0 * wLight)
+        let dim = Double(0.5 + 0.6 * wLight)
         let h1 = g.hues[1]
         // Deep water, nearly black: the genome's second hue, high up where the light comes from.
-        let top = Color3.linear(h1, 0.6, 0.2 * dim), bottom = Color3.linear(h1, 0.55, 0.03 * dim)
-        U.waterTop = top.w(1)
-        U.waterBottom = bottom.w(1)
-        U.fog = (bottom * 0.55 + top * 0.45).w(0.11)
+        var top = Color3.linear(h1, 0.6, 0.2 * dim), bottom = Color3.linear(h1, 0.55, 0.03 * dim)
+        let green = SIMD3<Float>(0.012, 0.03, 0.01) * nutrients * (1 - winter)
+        // Summer water is warmer and greener; winter water colder and bluer.
+        let warmCold = (season - 0.5) * (1 - winter)
+        top += green + SIMD3<Float>(0.004, 0.003, -0.004) * warmCold * 2 + SIMD3<Float>(-0.002, 0.0, 0.006) * winter
+        bottom += green * 0.3
+        U.waterTop = simd_max(top, SIMD3<Float>(repeating: 0)).w(1)
+        U.waterBottom = simd_max(bottom, SIMD3<Float>(repeating: 0)).w(1)
+        U.fog = (bottom * 0.55 + top * 0.45).w(0.05 + 0.13 * (1 - clarity) * (1 - 0.5 * winter))
+        U.worldA = SIMD4<Float>(clarity, nutrients, wLight, season)
+        U.worldB = SIMD4<Float>(winter, ripple, 0, 0)
+        U.look = SIMD4<Float>(Float(body.look.pigment), Float(body.look.vivid), Float(body.look.softness), Float(body.look.organs))
+        U.slosh = SIMD4<Float>(body.slosh.x, body.slosh.y, body.turbulence, body.loudness)
         U.hue0 = Color3.linear(g.hues[0], min(g.saturation + 0.15, 1), 1).w(1)
         U.hue1 = Color3.linear(g.hues[1], min(g.saturation + 0.25, 1), 1).w(1)
         U.hue2 = Color3.linear(g.hues[2], min(g.saturation + 0.2, 1), 1).w(1)
@@ -462,31 +490,39 @@ final class Renderer {
         U.mood = SIMD4<Float>(body.iridescence + ripple0, Float(light), Float(p.valence), Float(p.unease))
         U.mood2 = SIMD4<Float>(body.scatter, sleeping ? 1 : 0, night ? 1 : 0, body.flinch)
         U.mood3 = SIMD4<Float>(Float(p.warmth), Float(p.arousal), Float(p.curiosity), Float(form.organGlow))
-        U.mood4 = SIMD4<Float>(Float(form.milk), Float(stage.patina), Float(stage.planula), body.ciliaPhase)
+        U.mood4 = SIMD4<Float>(Float(form.milk), Float(body.look.patina), Float(stage.planula), body.ciliaPhase)
         U.burst = body.burstPoint.w(body.burstAge)
         U.touch = SIMD4<Float>(body.burstStrength, body.burstWarm, body.strokeAt, body.strokeLevel)
         U.touch2 = SIMD4<Float>(body.strokePhase, body.hold, Float(body.maturity), body.squash)
-        U.planula = SIMD4<Float>(b.R * 0.95, b.R * 0.62, body.spin, 0)
+        // The planula divides inside as it ripens: 1, 2, 4, then 8 cells by maturity 1.
+        U.planula = SIMD4<Float>(b.R * 0.95, b.R * 0.62, body.spin, Float(min(max(body.maturity, 0), 1)))
         let focus = simd_length(cam.eye - body.position)
         U.dof = SIMD4<Float>(focus, 1.2 + b.R, 1, 0)
-        U.post = SIMD4<Float>(0.06, 1.0, 0.02, 0.4)
-        U.seabed = SIMD4<Float>(Water.seabedY, night ? 0.35 : 0.9, renderScale, 0)
+        U.post = SIMD4<Float>(0.06, 0.85 + 0.3 * wLight, 0.02, 0.4)
+        U.seabed = SIMD4<Float>(Water.seabedY, (0.25 + 0.9 * wLight) * (1 - 0.4 * winter), renderScale, min(ripple + body.loudness, 1.5))
         return U
     }
 
-    /// Tentacles and oral arms as camera-facing ribbons. Oral arms twist and ruffle.
-    private func fillRibbons(body: BodyModel, buffer: MTLBuffer) -> Int {
-        ribbonDraws.removeAll(keepingCapacity: true)
-        let v = buffer.contents().bindMemory(to: RibbonVertex.self, capacity: Self.maxRibbonVertices)
-        var n = 0
-        let eye = body.camera.eye
+    /// Flora, oral arms and tentacles as camera-facing ribbons in one vertex and index buffer.
+    /// Returns the index count.
+    private func fillRibbons(state: CreatureState, genome: Genome, body: BodyModel, vertices: MTLBuffer, indices: MTLBuffer) -> Int {
+        var w = RibbonWriter(vertices: vertices.contents().bindMemory(to: RibbonVertex.self, capacity: Self.maxRibbonVertices),
+                             vertexCapacity: Self.maxRibbonVertices,
+                             indices: indices.contents().bindMemory(to: UInt32.self, capacity: Self.maxRibbonIndices),
+                             indexCapacity: Self.maxRibbonIndices, eye: body.camera.eye)
+        glow.removeAll(keepingCapacity: true)
+        let g = genome.body
+        if let world = state.world {
+            Flora.build(world: world, traces: state.traces, time: body.time, slosh: body.slosh, turbulence: body.turbulence,
+                        tint: Color3.linear(g.hues[1], 0.6, 1), writer: &w, glow: &glow, scratch: &scratch)
+        }
         let R = body.bell.R
-        let grownT = Float(body.stage.tentacles), grownO = Float(body.stage.oral)
+        let grownT = Float(body.look.tentacleGate), grownO = Float(body.look.oralGate)
         let frill = Float(body.form?.frill ?? 0.5)
         let t = Float(body.time)
-        func emit(_ raw: [SIMD3<Float>], kind: Float, id: Float, width: (Float) -> Float, ruffle: (Float, Int) -> (Float, Float),
-                  alpha: Float) {
-            // Smooth the chain with a Catmull-Rom spline, three points per segment.
+        let pigment = Float(body.look.pigment)
+        // Smooth a chain with a Catmull-Rom spline, three points per segment.
+        func smoothed(_ raw: [SIMD3<Float>]) -> ArraySlice<SIMD3<Float>> {
             smooth.removeAll(keepingCapacity: true)
             for i in 0..<raw.count - 1 {
                 let p0 = raw[max(i - 1, 0)], p1 = raw[i], p2 = raw[i + 1], p3 = raw[min(i + 2, raw.count - 1)]
@@ -501,52 +537,38 @@ final class Renderer {
                 }
             }
             smooth.append(raw[raw.count - 1])
-            let pts = smooth
-            let count = pts.count
-            guard count > 1, n + count * 2 <= Self.maxRibbonVertices else { return }
-            let start = n
-            for i in 0..<count {
-                let a = pts[max(i - 1, 0)], b = pts[min(i + 1, count - 1)]
-                let tangent = simd_normalize(b - a + SIMD3<Float>(0, 1e-6, 0))
-                let toCam = simd_normalize(eye - pts[i])
-                var side = simd_cross(tangent, toCam)
-                let l = simd_length(side)
-                side = l > 1e-5 ? side / l : SIMD3<Float>(1, 0, 0)
-                let f = Float(i) / Float(count - 1)
-                let w = width(f)
-                let (rl, rr) = ruffle(f, i)
-                v[n] = RibbonVertex(position: (pts[i] + side * (w + rl)).w(-1), data: SIMD4<Float>(f, kind, id, alpha))
-                v[n + 1] = RibbonVertex(position: (pts[i] - side * (w + rr)).w(1), data: SIMD4<Float>(f, kind, id, alpha))
-                n += 2
-            }
-            ribbonDraws.append((start, n - start))
+            return smooth[...]
         }
         if grownO > 0.03 {
-            for (k, arm) in body.oralArms.enumerated() {
+            // Oral arms take the body's pigment.
+            let armColor = (Color3.linear(g.hues[0], 0.35 + 0.5 * Double(pigment), 1) * (0.5 + 0.5 * pigment)
+                + SIMD3<Float>(1, 0.95, 0.9) * (0.5 - 0.4 * pigment)).w(1)
+            for (k, arm) in body.oralArms.enumerated() where arm.points.count > 1 {
                 let phase = Float(k) * 1.9
-                emit(arm.points, kind: 1, id: Float(k), width: { f in
-                    // Wide near the mouth, tapering; the ribbon twists, so it narrows where it turns edge-on.
+                w.strand(smoothed(arm.points), kind: 1, id: Float(k), color: armColor, alpha: grownO, width: { f in
+                    // Wide near the mouth, tapering; the ribbon twists, narrowing where it turns edge-on.
                     let twist = abs(cos(f * 5 + phase + t * 0.3)) * 0.7 + 0.3
                     return R * 0.11 * (1 - 0.55 * f) * (0.4 + 0.6 * grownO) * twist * min(f * 8 + 0.2, 1)
                 }, ruffle: { f, i in
                     let a = R * 0.035 * frill * sin(Float(i) * 0.45 + t * 1.1 + phase) * (0.3 + f)
                     let b = R * 0.035 * frill * sin(Float(i) * 0.55 - t * 0.9 + phase * 0.7) * (0.3 + f)
                     return (a, b)
-                }, alpha: grownO)
+                })
             }
         }
         if grownT > 0.03 {
-            let width = max(R * 0.011, 0.009)
-            for (k, c) in body.tentacles.enumerated() {
-                emit(c.points, kind: 0, id: Float(k), width: { f in width * (1 - 0.55 * f) }, ruffle: { _, _ in (0, 0) },
-                     alpha: min(grownT, 1))
+            let width = max(R * 0.011, 0.006)
+            let c2 = Color3.linear(g.hues[2], 0.35, 1).w(1), c1 = Color3.linear(g.hues[1], 0.35, 1).w(1)
+            for (k, c) in body.tentacles.enumerated() where c.points.count > 1 {
+                w.strand(smoothed(c.points), kind: 0, id: Float(k), color: k % 2 == 0 ? c2 : c1, alpha: min(grownT, 1),
+                         width: { f in width * (1 - 0.55 * f) })
             }
         }
-        return n
+        return w.indexCount
     }
 
     /// Sparks from touch, and the light flecks of the trails it made on the seabed.
-    private func fillSparks(life: Life, body: BodyModel, buffer: MTLBuffer) -> Int {
+    private func fillSparks(state: CreatureState, body: BodyModel, buffer: MTLBuffer) -> Int {
         let out = buffer.contents().bindMemory(to: SparkInstance.self, capacity: Self.maxSparks)
         var n = 0
         let t = Float(body.time)
@@ -561,7 +583,12 @@ final class Renderer {
             n += 1
         }
         // Trails: a wake of comb-light flecks along a curve on the sand, shimmering.
-        for trace in life.state.traces where trace.kind == .scribble {
+        // Points of light from the flora: tips, plankton, spores.
+        for p in glow where n < Self.maxSparks {
+            out[n] = SparkInstance(position: p.position.w(p.size), color: p.color.w(0), velocity: SIMD4<Float>())
+            n += 1
+        }
+        for trace in state.traces where trace.kind == .scribble {
             let v = Float(trace.variant % 1000) / 1000
             let base = tracePoint(trace)
             for i in 0..<18 where n < Self.maxSparks {
@@ -577,18 +604,16 @@ final class Renderer {
         return n
     }
 
-    private func tracePoint(_ t: Trace) -> SIMD3<Float> {
-        SIMD3<Float>((Float(t.x) - 0.5) * 3.6, Water.seabedY, -3.5 + Float(t.y) * 4.5)
-    }
+    private func tracePoint(_ t: Trace) -> SIMD3<Float> { Water.floor(x: t.x, y: t.y) }
 
     /// Beads (and stacks of them) first, then woven rings; returns both counts.
-    private func fillObjects(life: Life, buffer: MTLBuffer) -> (beads: Int, rings: Int) {
+    private func fillObjects(state: CreatureState, genome: Genome, buffer: MTLBuffer) -> (beads: Int, rings: Int) {
         let out = buffer.contents().bindMemory(to: ObjectInstance.self, capacity: Self.maxObjects)
-        let g = life.genome.body
-        let now = life.state.tick
+        let g = genome.body
+        let now = state.tick
         var n = 0
         func age(_ t: Trace) -> Float { Float(max(0.5, 0.95 - Double(now - t.tick) / 86_400 * 0.05)) }
-        for t in life.state.traces where (t.kind == .pebble || t.kind == .stack) && n < Self.maxObjects - 8 {
+        for t in state.traces where (t.kind == .pebble || t.kind == .stack) && n < Self.maxObjects - 8 {
             let v = Float(t.variant % 1000) / 1000
             let base = tracePoint(t)
             let count = t.kind == .pebble ? 1 : 2 + Int(t.variant % 3)
@@ -605,7 +630,7 @@ final class Renderer {
             }
         }
         let beads = n
-        for t in life.state.traces where t.kind == .nest && n < Self.maxObjects {
+        for t in state.traces where t.kind == .nest && n < Self.maxObjects {
             let v = Float(t.variant % 1000) / 1000
             let hue = Color3.rgb(g.hues[Int(t.variant % 3)], 0.6, 1)
             let r: Float = 0.32 + 0.06 * v
@@ -653,11 +678,6 @@ final class GPUTiming: @unchecked Sendable {
 }
 
 // GPU-side layouts; must match the structs of the same name in Renderer.metal.
-struct RibbonVertex {
-    var position: SIMD4<Float>
-    var data: SIMD4<Float>
-}
-
 struct SparkInstance {
     var position: SIMD4<Float>
     var color: SIMD4<Float>

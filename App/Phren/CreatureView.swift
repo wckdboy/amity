@@ -3,15 +3,14 @@ import PhrenCore
 import SwiftUI
 
 /// The creature's 3D world: an `MTKView` driven at the display's rate (up to 120 Hz), drawn by the
-/// shared `Renderer`. It reads the store's life and the body model; it never writes either.
-/// Touches are handled by SwiftUI above it.
+/// shared `Renderer`. It reads the store's life, the body model and the sensor hub's live values;
+/// it never writes creature state. Touches are handled by SwiftUI above it.
 struct CreatureView: UIViewRepresentable {
     let store: Store
+    let senses: SensorHub
     let bodyModel: BodyModel
-    /// Camera tilt for parallax, from the phone's gravity later; zero for now.
-    var cameraTilt: CGVector = .zero
 
-    func makeCoordinator() -> Coordinator { Coordinator(store: store, bodyModel: bodyModel) }
+    func makeCoordinator() -> Coordinator { Coordinator(store: store, senses: senses, bodyModel: bodyModel) }
 
     func makeUIView(context: Context) -> MTKView {
         let view = MTKView(frame: .zero, device: context.coordinator.renderer?.device)
@@ -27,19 +26,18 @@ struct CreatureView: UIViewRepresentable {
         return view
     }
 
-    func updateUIView(_ view: MTKView, context: Context) {
-        context.coordinator.cameraTilt = cameraTilt
-    }
+    func updateUIView(_ view: MTKView, context: Context) {}
 
     @MainActor
     final class Coordinator: NSObject, MTKViewDelegate {
         let store: Store
+        let senses: SensorHub
         let bodyModel: BodyModel
         let renderer: Renderer?
-        var cameraTilt = CGVector.zero
 
-        init(store: Store, bodyModel: BodyModel) {
+        init(store: Store, senses: SensorHub, bodyModel: BodyModel) {
             self.store = store
+            self.senses = senses
             self.bodyModel = bodyModel
             if let device = MTLCreateSystemDefaultDevice(), let library = device.makeDefaultLibrary() {
                 renderer = try? Renderer(device: device, library: library, outputFormat: .bgra8Unorm)
@@ -55,9 +53,11 @@ struct CreatureView: UIViewRepresentable {
                   let commandBuffer = renderer.makeCommandBuffer() else { return }
             let size = view.drawableSize
             bodyModel.aspect = Float(size.width / max(size.height, 1))
-            bodyModel.cameraTilt = cameraTilt
+            // The phone's live senses, as plain numbers: tilt, shake, sound, a face. View only.
+            bodyModel.ambient = Ambient(gravity: senses.gravity, shake: senses.userAcceleration,
+                                        loudness: senses.loudness, face: senses.facePresent)
             bodyModel.update(to: Date(), state: life.state, genome: life.genome)
-            renderer.encode(commandBuffer, life: life, body: bodyModel, output: drawable.texture)
+            renderer.encode(commandBuffer, state: life.state, genome: life.genome, body: bodyModel, output: drawable.texture)
             commandBuffer.present(drawable)
             commandBuffer.commit()
         }

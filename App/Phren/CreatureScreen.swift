@@ -4,6 +4,7 @@ import SwiftUI
 /// The creature fills the screen; there is no other interface until you touch.
 struct CreatureScreen: View {
     @Environment(Store.self) private var store
+    @Environment(SensorHub.self) private var senses
     @State private var bodyModel = BodyModel()
     @State private var touch = TouchReader()
     @State private var showingInspector = false
@@ -12,7 +13,7 @@ struct CreatureScreen: View {
         GeometryReader { geo in
             if let life = store.life {
                 ZStack {
-                    CreatureView(store: store, bodyModel: bodyModel)
+                    CreatureView(store: store, senses: senses, bodyModel: bodyModel)
                     Color.clear
                         .contentShape(Rectangle())
                         .gesture(
