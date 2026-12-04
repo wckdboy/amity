@@ -13,9 +13,10 @@ struct CreatureView: UIViewRepresentable {
     let senses: SensorHub
     let bodyModel: BodyModel
     let expressive: Expressive
+    let room: RoomSession
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(store: store, senses: senses, bodyModel: bodyModel, expressive: expressive)
+        Coordinator(store: store, senses: senses, bodyModel: bodyModel, expressive: expressive, room: room)
     }
 
     static func dismantleUIView(_ view: MTKView, coordinator: Coordinator) {
@@ -44,6 +45,8 @@ struct CreatureView: UIViewRepresentable {
         let senses: SensorHub
         let bodyModel: BodyModel
         let expressive: Expressive
+        let room: RoomSession
+        private var lastDraw: CFTimeInterval?
         let renderer: Renderer?
         private let haptics = Haptics()
         private let voice = Voice()
@@ -58,7 +61,8 @@ struct CreatureView: UIViewRepresentable {
         private var perfLoggedAt = Date()
         private var probeCounts = (logCount: -1, fields: [(String, String)]())
 
-        init(store: Store, senses: SensorHub, bodyModel: BodyModel, expressive: Expressive) {
+        init(store: Store, senses: SensorHub, bodyModel: BodyModel, expressive: Expressive, room: RoomSession) {
+            self.room = room
             self.store = store
             self.senses = senses
             self.bodyModel = bodyModel
@@ -73,7 +77,11 @@ struct CreatureView: UIViewRepresentable {
             let center = NotificationCenter.default
             observers.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil,
                                                 queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.inFront = false; self?.quiet() }
+                MainActor.assumeIsolated {
+                    self?.inFront = false
+                    self?.quiet()
+                    if let self { self.room.leaveNow(body: self.bodyModel) }
+                }
             })
             observers.append(center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil,
                                                 queue: .main) { [weak self] _ in
@@ -111,10 +119,16 @@ struct CreatureView: UIViewRepresentable {
                 bodyModel.thought = Self.latestThought(in: life)
             }
             let now = Date()
+            // In the room, the AR camera replaces the pool's before the body moves.
+            let tick = CACurrentMediaTime()
+            let roomInput = room.frame(body: bodyModel, state: life.state, viewport: size,
+                                       dt: min(tick - (lastDraw ?? tick), 0.1))
+            lastDraw = tick
             bodyModel.update(to: now, state: life.state, genome: life.genome)
             express(life: life, ambient: ambient)
             expressive.observe(bodyModel.expression, ambient: ambient, now: now)
-            renderer.encode(commandBuffer, state: life.state, genome: life.genome, body: bodyModel, output: drawable.texture)
+            renderer.encode(commandBuffer, state: life.state, genome: life.genome, body: bodyModel, output: drawable.texture,
+                            room: roomInput)
             if TestMode.isOn {
                 // The interval between draws: the frame cadence MTKView manages to keep.
                 frameClock.presented(at: CACurrentMediaTime())
@@ -160,7 +174,7 @@ struct CreatureView: UIViewRepresentable {
                 ("p95", String(format: "%.2f", f.p95)), ("p99", String(format: "%.2f", f.p99)),
                 ("dropped", "\(f.dropped)"), ("gpu50", String(format: "%.2f", gpu.median)),
                 ("gpu95", String(format: "%.2f", gpu.p95)), ("thermal", thermal),
-                ("bgtaps", "\(TestProbe.shared.backgroundTaps)"),
+                ("bgtaps", "\(TestProbe.shared.backgroundTaps)"), ("room", room.phase.rawValue),
             ]
             TestProbe.shared.set(probeCounts.fields + perf)
             if now.timeIntervalSince(perfLoggedAt) >= 15 {

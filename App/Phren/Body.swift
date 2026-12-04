@@ -314,6 +314,9 @@ final class BodyModel {
     /// Parallax from the phone's tilt, relative to how it is usually held.
     private(set) var cameraTilt = CGVector.zero
     var framing: Float = 0
+    /// In the room, the AR camera (in body units) replaces the pool's camera, so touches, gaze and
+    /// approach all use the phone's real view. Set by the room each frame; nil in the pool.
+    var cameraOverride: Camera?
     /// Water displacement and velocity from tilting (slosh), and turbulence from shaking.
     private(set) var slosh = SIMD2<Float>()
     private var sloshVelocity = SIMD2<Float>()
@@ -572,8 +575,8 @@ final class BodyModel {
         now = date
         feelPhone(dt: dt)
         stepCameraRig(dt: dt)
-        camera = Camera(aspect: aspect, time: time, tilt: cameraTilt, framing: rig.framing, focus: rig.focus,
-                        focusSize: rig.size)
+        camera = cameraOverride ?? Camera(aspect: aspect, time: time, tilt: cameraTilt, framing: rig.framing,
+                                          focus: rig.focus, focusSize: rig.size)
         let p = state.pressures
         let activity = state.activity
         feelLooked(dt: dt)

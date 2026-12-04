@@ -61,6 +61,23 @@ struct Camera: Sendable {
         invViewProj = viewProj.inverse
     }
 
+    /// A camera given by its matrices: in the room, ARKit's projection, and its view with the
+    /// creature's anchor and scale folded in, so everything else keeps working in body units.
+    init(view: simd_float4x4, proj: simd_float4x4, aspect: Float) {
+        self.view = view
+        self.proj = proj
+        viewProj = proj * view
+        invViewProj = viewProj.inverse
+        let inv = view.inverse
+        let e = inv.columns.3
+        eye = SIMD3<Float>(e.x, e.y, e.z) / max(e.w, 1e-6)
+        let f = inv.columns.2
+        let forward = -simd_normalize(SIMD3<Float>(f.x, f.y, f.z))
+        target = eye + forward
+        fovY = 2 * atan(1 / max(proj.columns.1.y, 1e-4))
+        self.aspect = aspect
+    }
+
     /// A ray through a scene point (0...1, y down).
     func ray(_ p: CGPoint) -> (origin: SIMD3<Float>, dir: SIMD3<Float>) {
         let x = Float(p.x) * 2 - 1, y = 1 - Float(p.y) * 2

@@ -77,10 +77,11 @@ final class Offscreen {
         return t
     }
 
-    func frame(state: CreatureState, genome: Genome, body: BodyModel, w: Int, h: Int, wait: Bool = true) -> MTLTexture {
+    func frame(state: CreatureState, genome: Genome, body: BodyModel, w: Int, h: Int, wait: Bool = true,
+               room: RoomInput? = nil) -> MTLTexture {
         let t = target(w, h)
         let cb = renderer.makeCommandBuffer()!
-        renderer.encode(cb, state: state, genome: genome, body: body, output: t)
+        renderer.encode(cb, state: state, genome: genome, body: body, output: t, room: room)
         cb.commit()
         if wait { cb.waitUntilCompleted() }
         return t
@@ -462,6 +463,9 @@ MainActor.assumeIsolated {
         tilts.append(shot(o, tl, square: true))
     }
     sheet(tilts, scale: 0.3, to: out(".tilt"))
+
+    // Into the room: the creature over a synthetic room with depth (ARKit can't run here).
+    renderRoomScenes(o, life: awakeLife, out: out)
 
     // The egg on the hatch screen, three moments.
     var eggs: [CGImage] = []

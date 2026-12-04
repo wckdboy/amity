@@ -55,6 +55,25 @@ struct Uniforms {
     float4 daylight;        // light, dark
 };
 
+// The room (Room.metal, RoomInput in Renderer.swift). Must match `RoomUniforms` in Renderer.swift.
+struct RoomUniforms {
+    float4 mode;     // in room (0..1), pour level, camera is YCbCr, has depth
+    float4 image0;   // view uv -> image uv: a, c, tx
+    float4 image1;   // b, d, ty
+    float4 projZ;    // proj[2][2], proj[3][2], metres per body unit, has environment
+    float4 ambient;  // white balance rgb, ambient light (0 dark .. 1 bright)
+    float4 splash;   // light splash strength, contact shadow strength, caustic time, 0
+};
+
+// In the room, whether a fragment is behind something real (the LiDAR depth written in the scene
+// pass): furniture, walls and hands hide it.
+bool hiddenByRoom(float4 pos, constant Uniforms &U, constant RoomUniforms &R, depth2d<float> roomZ) {
+    if (R.mode.x < 0.5) { return false; }
+    constexpr sampler pt(filter::nearest, address::clamp_to_edge);
+    float z = roomZ.sample(pt, pos.xy * U.screen.zw);
+    return pos.z > z + 0.0004;
+}
+
 // MARK: Helpers
 
 float sq(float x) { return x * x; }
@@ -396,6 +415,17 @@ vertex ParticleOut sparkVertex(uint vid [[vertex_id]], uint iid [[instance_id]],
     o.q = corner;
     o.color = s.color;
     return o;
+}
+
+// Sparks in the jelly pass: like any particle, but hidden behind real things in the room.
+fragment float4 sparkFragment(ParticleOut in [[stage_in]], constant Uniforms &U [[buffer(0)]],
+                              constant RoomUniforms &RM [[buffer(2)]], depth2d<float> roomZ [[texture(1)]]) {
+    if (hiddenByRoom(in.position, U, RM, roomZ)) { discard_fragment(); }
+    float r2 = dot(in.q, in.q);
+    if (r2 > 1.0) { discard_fragment(); }
+    float core = exp(-r2 * 9.0);
+    float halo = (1.0 - r2) * 0.35;
+    return float4(in.color.rgb * (core * 2.0 + halo), 0.0);
 }
 
 fragment float4 particleFragment(ParticleOut in [[stage_in]]) {
@@ -778,7 +808,10 @@ fragment float4 bellBackFragment(BellOut in [[stage_in]], constant Uniforms &U [
 // Front faces: glass. Screen-space refraction of the scene with dispersion, Fresnel reflection,
 // absorption tinted by the genome, light through the gonads, and the bell's own light.
 fragment float4 bellFrontFragment(BellOut in [[stage_in]], constant Uniforms &U [[buffer(0)]],
-                                  constant ExpressionLight &X [[buffer(1)]], texture2d<float> scene [[texture(0)]]) {
+                                  constant ExpressionLight &X [[buffer(1)]], texture2d<float> scene [[texture(0)]],
+                                  constant RoomUniforms &RM [[buffer(2)]], depth2d<float> roomZ [[texture(1)]],
+                                  texturecube<float> envCube [[texture(2)]]) {
+    if (hiddenByRoom(in.position, U, RM, roomZ)) { discard_fragment(); }
     constexpr sampler lin(filter::linear, address::clamp_to_edge);
     float3 N = normalize(in.normal);
     float3 V = normalize(U.camPos.xyz - in.world);
@@ -843,6 +876,11 @@ fragment float4 bellFrontFragment(BellOut in [[stage_in]], constant Uniforms &U 
     // Fresnel: the water and the light above, mirrored at grazing angles; a sharp highlight.
     float fres = 0.02 + 0.98 * pow(1.0 - nv, 5.0);
     float3 refl = environment(reflect(-V, N), U);
+    // In the room, the real room mirrored: ARKit's environment probe.
+    if (RM.mode.x > 0.5 && RM.projZ.w > 0.5) {
+        float3 e = envCube.sample(lin, reflect(-V, N)).rgb;
+        refl = pow(e, float3(2.2)) * 0.8 / max(U.post.y, 0.05);
+    }
     c += refl * fres * 1.4;
     float3 Hh = normalize(U.lightDir.xyz + V);
     c += float3(1.0, 0.97, 0.92) * pow(saturate(dot(N, Hh)), 900.0) * 0.8;
@@ -896,7 +934,9 @@ float3 cellAt(int i, int level) {
 // A glassy cell, lit from within: the clear body refracts the water behind; inside it, cells
 // divide 1, 2, 4, 8 as it ripens, each a soft luminous sphere with a brighter nucleus.
 fragment float4 planulaFragment(PlanulaOut in [[stage_in]], constant Uniforms &U [[buffer(0)]],
-                                texture2d<float> scene [[texture(0)]]) {
+                                texture2d<float> scene [[texture(0)]], constant RoomUniforms &RM [[buffer(2)]],
+                                depth2d<float> roomZ [[texture(1)]]) {
+    if (hiddenByRoom(in.position, U, RM, roomZ)) { discard_fragment(); }
     constexpr sampler lin(filter::linear, address::clamp_to_edge);
     float3 N = normalize(in.normal);
     float3 V = normalize(U.camPos.xyz - in.world);
@@ -978,7 +1018,9 @@ vertex RibbonOut ciliumVertex(uint vid [[vertex_id]], uint iid [[instance_id]], 
     return o;
 }
 
-fragment float4 ciliumFragment(RibbonOut in [[stage_in]], constant Uniforms &U [[buffer(0)]]) {
+fragment float4 ciliumFragment(RibbonOut in [[stage_in]], constant Uniforms &U [[buffer(0)]],
+                               constant RoomUniforms &RM [[buffer(2)]], depth2d<float> roomZ [[texture(1)]]) {
+    if (hiddenByRoom(in.position, U, RM, roomZ)) { discard_fragment(); }
     float core = 1.0 - abs(in.across);
     float fw = fract(in.kind * -0.75 + 0.5 - U.mood4.w);
     float crest = smoothstep(0.0, 0.25, fw) * smoothstep(0.6, 0.3, fw);
