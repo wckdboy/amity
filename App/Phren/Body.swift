@@ -571,7 +571,9 @@ final class BodyModel {
         world = state.world
         now = date
         feelPhone(dt: dt)
-        camera = Camera(aspect: aspect, time: time, tilt: cameraTilt, framing: framing, focus: position, focusSize: bell.R)
+        stepCameraRig(dt: dt)
+        camera = Camera(aspect: aspect, time: time, tilt: cameraTilt, framing: rig.framing, focus: rig.focus,
+                        focusSize: rig.size)
         let p = state.pressures
         let activity = state.activity
         feelLooked(dt: dt)
@@ -669,6 +671,44 @@ final class BodyModel {
         let shake = Float(max(ambient.shake - 0.06, 0))
         turbulence += (min(shake * 3, 1.5) - turbulence) * min(dt * (shake > 0 ? 6 : 1.2), 1)
         loudness += (Float(ambient.loudness) - loudness) * min(dt * 3, 1)
+    }
+
+    // MARK: Camera rig
+
+    /// The camera follows with inertia: what it frames (focus, size, framing) trails the creature
+    /// on a critically damped spring, so the documentary orbit never jerks when it darts.
+    struct CameraRig: Sendable {
+        var focus = SIMD3<Float>()
+        var focusVelocity = SIMD3<Float>()
+        var size: Float = 1
+        var sizeVelocity: Float = 0
+        var framing: Float = 0
+        var framingVelocity: Float = 0
+        var started = false
+    }
+
+    private(set) var rig = CameraRig()
+
+    private func stepCameraRig(dt: Float) {
+        let goalSize = bell.R
+        guard rig.started, dt > 0 else {
+            rig = CameraRig(focus: position, size: goalSize, framing: framing, started: true)
+            return
+        }
+        // Critically damped: x'' = w^2 (goal - x) - 2 w x', integrated in small steps.
+        let w: Float = 1.6
+        let n = max(Int((dt / (1.0 / 120)).rounded(.up)), 1)
+        let h = dt / Float(n)
+        for _ in 0..<n {
+            let pull: SIMD3<Float> = (position - rig.focus) * (w * w)
+            let damp: SIMD3<Float> = rig.focusVelocity * (2 * w)
+            rig.focusVelocity += (pull - damp) * h
+            rig.focus += rig.focusVelocity * h
+            rig.sizeVelocity += ((goalSize - rig.size) * w * w - rig.sizeVelocity * 2 * w) * h
+            rig.size += rig.sizeVelocity * h
+            rig.framingVelocity += ((framing - rig.framing) * w * w - rig.framingVelocity * 2 * w) * h
+            rig.framing += rig.framingVelocity * h
+        }
     }
 
     // MARK: Being looked at, and live reactions
@@ -920,6 +960,22 @@ final class BodyModel {
         let shrink: Float = Float(p.unease) * 0.3 + flinch * 0.6 + q.flee * 0.5
         want -= toCam * shrink
         want = simd_normalize(want)
+        // Coming close, it keeps its bell three-quarter-on: steering toward the lens and turning to
+        // the person may tip it only slightly toward the viewer, never point its apex at the lens.
+        if !fleeing && !sleeping {
+            let flatCam = SIMD3<Float>(toCam.x, 0, toCam.z)
+            if simd_length(flatCam) > 1e-3 {
+                let h = simd_normalize(flatCam)
+                let near: Float = Form.smoothF(-1.2, 0.6, max(target.z, position.z))
+                let maxTip: Float = 0.62 - 0.36 * near + 1.2 * Float(stage.arms)
+                let along = simd_dot(want, h)
+                let cap = sin(maxTip)
+                if along > cap {
+                    let pulled: SIMD3<Float> = want - h * (along - cap)
+                    want = simd_normalize(pulled)
+                }
+            }
+        }
         // Mostly upright: only fleeing turns it far from vertical.
         let limit: Float = fleeing ? 2.2 : 1.1 + 0.4 * Float(stage.arms)
         let ang = acos(min(max(simd_dot(want, up), -1), 1))
