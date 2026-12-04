@@ -112,7 +112,7 @@ final class SensorHub {
     func setEnabled(_ channel: Sense.Channel, _ on: Bool) {
         guard isEnabled(channel) != on else { return }
         enabled[channel] = on
-        defaults.set(on, forKey: Self.enabledKey(channel))
+        if !TestMode.isOn { defaults.set(on, forKey: Self.enabledKey(channel)) }
         guard running, let source = sources.first(where: { $0.channels.contains(channel) }) else {
             if !on { status[channel] = .off }
             return
@@ -163,7 +163,7 @@ final class SensorHub {
         facePresent = false
         loudness = 0
         userAcceleration = 0
-        defaults.set(Date(), forKey: Self.lastStopKey)
+        if !TestMode.isOn { defaults.set(Date(), forKey: Self.lastStopKey) }
     }
 
     /// Pauses the front camera while something else needs the screen's attention (the inspector).
@@ -185,7 +185,7 @@ final class SensorHub {
     func setFaceTracking(_ on: Bool) {
         guard faceTracking != on else { return }
         faceTracking = on
-        defaults.set(on, forKey: Self.faceTrackingKey)
+        if !TestMode.isOn { defaults.set(on, forKey: Self.faceTrackingKey) }
         guard running, !cameraPaused, let camera = sources.first(where: { $0 is CameraSource }) else { return }
         camera.stop()
         facePresent = false

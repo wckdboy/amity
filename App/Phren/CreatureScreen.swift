@@ -38,6 +38,8 @@ struct CreatureScreen: View {
                 }
                 .accessibilityElement()
                 .accessibilityLabel(Describe.state(life.state))
+                .accessibilityIdentifier("phren.creature")
+                .accessibilityValue(TestMode.isOn ? TestProbe.shared.text : "")
                 .accessibilityAction(named: "Stroke") { store.touch(.stroke, strength: 0.6) }
                 .accessibilityAction(named: "Hold") { store.touch(.hold, strength: 0.6) }
                 .accessibilityAction(named: "Praise") { store.praise() }

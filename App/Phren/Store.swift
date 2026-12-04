@@ -32,14 +32,19 @@ final class Store {
     /// Keeps the app running briefly after it is backgrounded, until leaving is recorded and saved.
     private var leavingTask: UIBackgroundTaskIdentifier = .invalid
 
-    let fileURL: URL = {
-        let dir = URL.applicationSupportDirectory.appending(path: "Phren", directoryHint: .isDirectory)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appending(path: "phren.creature.json")
-    }()
+    /// `Application Support/Phren/phren.creature.json`; in test mode, `PhrenTest/` instead.
+    let fileURL: URL
 
     init() {
+        let base = URL.applicationSupportDirectory
+        if TestMode.wantsReset {
+            do { try TestMode.removeTestData(base: base) } catch { TestMode.log.error("reset failed: \(error)") }
+        }
+        fileURL = TestMode.creatureFile(testMode: TestMode.isOn, base: base)
+        try? FileManager.default.createDirectory(
+            at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         load()
+        if TestMode.wantsHatch && canHatch { hatch(from: TestMode.fixedMoment()) }
     }
 
     var canHatch: Bool { loaded && life == nil && recoveryProblem == nil }
