@@ -19,6 +19,34 @@ struct GlowPoint {
     var size: Float
 }
 
+/// Water movement the flora and snow feel: the jet wake behind the bell after each pulse, and a
+/// vortex where a finger touched. `snowFlow` in Renderer.metal is the same field.
+struct Flow {
+    var wake: Float = 0
+    /// The direction the wake flows (from the bell, away from its apex).
+    var wakeAxis = SIMD3<Float>(0, -1, 0)
+    var origin = SIMD3<Float>()
+    var radius: Float = 1
+    var vortex: Float = 0
+    var vortexAt = SIMD3<Float>()
+    var viewAxis = SIMD3<Float>(0, 0, -1)
+
+    func offset(_ p: SIMD3<Float>) -> SIMD3<Float> {
+        let rel = p - origin
+        let along = simd_dot(rel, wakeAxis)
+        let across = rel - wakeAxis * along
+        let r = radius * 1.4
+        let side = exp(-simd_dot(across, across) / (r * r))
+        let ahead = min(max((along + radius * 0.2) / (radius * 1.2), 0), 1)
+        let fade = exp(-max(along, 0) / (radius * 5))
+        var d = wakeAxis * (wake * side * ahead * fade * radius * 0.8)
+        let rv = p - vortexAt
+        let swirl = simd_cross(viewAxis, rv) * (vortex * exp(-simd_dot(rv, rv) / 0.8))
+        d += swirl * 0.8
+        return d
+    }
+}
+
 /// Writes camera-facing ribbons into a vertex and index buffer, so every strand of the frame goes
 /// out in one indexed draw.
 struct RibbonWriter {
@@ -97,7 +125,7 @@ enum Flora {
     }
 
     /// Writes every patch's strands, and appends its points of light to `glow`.
-    static func build(world: PhrenCore.World, traces: [Trace], time: Double, slosh: SIMD2<Float>, turbulence: Float,
+    static func build(world: PhrenCore.World, traces: [Trace], time: Double, slosh: SIMD2<Float>, turbulence: Float, flow: Flow,
                       tint: SIMD3<Float>, writer: inout RibbonWriter, glow: inout [GlowPoint], scratch: inout [SIMD3<Float>]) {
         let t = Float(time)
         let winter = Float(world.winter)
@@ -110,14 +138,19 @@ enum Flora {
                 let n = Int(6 + 46 * biomass * (1 - 0.5 * grazed))
                 for j in 0..<n {
                     let h = hash(pi, j, 7)
-                    let p = base + SIMD3<Float>((hash(pi, j, 1) - 0.5) * 1.3 + sin(t * 0.13 + Float(j)) * 0.15,
-                                                0.25 + h * 3.2 + sin(t * 0.21 + Float(j) * 1.7) * 0.1,
-                                                (hash(pi, j, 2) - 0.5) * 1.3 + slosh.x * 0.2)
-                    glow.append(GlowPoint(position: p, color: col * light * (0.5 + 0.5 * sin(t * 1.3 + Float(j))), size: 0.012 + 0.012 * h))
+                    let fj = Float(j)
+                    let dx: Float = (hash(pi, j, 1) - 0.5) * 1.3 + sin(t * 0.13 + fj) * 0.15
+                    let dy: Float = 0.25 + h * 3.2 + sin(t * 0.21 + fj * 1.7) * 0.1
+                    let dz: Float = (hash(pi, j, 2) - 0.5) * 1.3 + slosh.x * 0.2
+                    let p: SIMD3<Float> = base + SIMD3<Float>(dx, dy, dz)
+                    let twinkle: Float = 0.5 + 0.5 * sin(t * 1.3 + fj)
+                    let lit: SIMD3<Float> = col * (light * twinkle)
+                    let moved: SIMD3<Float> = p + flow.offset(p)
+                    glow.append(GlowPoint(position: moved, color: lit, size: 0.012 + 0.012 * h))
                 }
             } else {
                 strands(kind: patch.kind, patch: pi, at: base, radius: 0.18 + 0.32 * biomass, biomass: biomass, grazed: grazed,
-                        ground: ground, scale: 1, color: col, light: light, t: t, slosh: slosh, turbulence: turbulence,
+                        ground: ground, scale: 1, color: col, light: light, t: t, slosh: slosh, turbulence: turbulence, flow: flow,
                         writer: &writer, glow: &glow, scratch: &scratch)
             }
             // Winter: spores resting on the sand.
@@ -134,7 +167,7 @@ enum Flora {
                 guard dx * dx + dy * dy < 0.22 * 0.22 else { continue }
                 strands(kind: patch.kind, patch: pi * 31 + ti + 100, at: Water.floor(x: trace.x, y: trace.y), radius: 0.12,
                         biomass: ground * (0.4 + 0.6 * biomass), grazed: grazed * 0.5, ground: 0, scale: 0.45 + 0.4 * ground,
-                        color: col, light: light * (0.6 + 0.6 * ground), t: t, slosh: slosh, turbulence: turbulence,
+                        color: col, light: light * (0.6 + 0.6 * ground), t: t, slosh: slosh, turbulence: turbulence, flow: flow,
                         writer: &writer, glow: &glow, scratch: &scratch)
             }
         }
@@ -142,7 +175,7 @@ enum Flora {
 
     private static func strands(kind: PhrenCore.World.Flora, patch pi: Int, at base: SIMD3<Float>, radius: Float, biomass: Float,
                                 grazed: Float, ground: Float, scale: Float, color: SIMD3<Float>, light: Float, t: Float,
-                                slosh: SIMD2<Float>, turbulence: Float, writer: inout RibbonWriter, glow: inout [GlowPoint],
+                                slosh: SIMD2<Float>, turbulence: Float, flow: Flow, writer: inout RibbonWriter, glow: inout [GlowPoint],
                                 scratch: inout [SIMD3<Float>]) {
         let (baseCount, height, width): (Float, Float, Float) = switch kind {
         case .algae: (14, 1.7, 0.03)
@@ -185,6 +218,7 @@ enum Flora {
                 }
                 let sway = sin(t * 0.7 + phase + f * 2.5) * 0.1 * f * h * stiff
                 p.x += sway + slosh.x * f * 0.5 * stiff + sin(t * 3 + phase + f * 4) * turbulence * 0.15 * f
+                p += flow.offset(p) * f * stiff
                 p.z += cos(t * 0.5 + phase) * 0.05 * f * h * stiff
                 scratch.append(p)
             }
