@@ -244,6 +244,8 @@ struct ExpressionLight: Sendable, Equatable {
     var f = SIMD4<Float>(0, 0, 1, 0)
     /// eye-contact glow, song note brightness, 0, 0
     var g = SIMD4<Float>()
+    /// a dream (`DreamCue.encode`): level, clock (s), tone, packed motifs and shape; with
+    /// `g.z` (which moment, and how far through) and `g.w` (seed)
     var h = SIMD4<Float>()
 }
 
@@ -267,6 +269,8 @@ struct ThoughtCue: Equatable, Sendable {
     var tone: Double
     /// When it was thought, in creature ticks.
     var tick: Int64
+    /// While the thought plays as a dream (`DreamLight.swift`).
+    var dream: DreamCue? = nil
 }
 
 /// What the body knows that the engine needs this frame.
@@ -320,6 +324,8 @@ final class ExpressionEngine {
     private var lastBlink = 0.0
     private var drift = SIMD2<Float>()
     private var smoothedHeading: Double?
+    private var dreamBody = DreamBody()
+    private var dream: DreamCue?
 
     // Edges.
     private var seen: (startle: Int, lifted: Int, jolt: Int)?
@@ -430,6 +436,8 @@ final class ExpressionEngine {
         firstAge += dt
         blinkDim = max(blinkDim - dt * 5, 0)
 
+        dream = thought?.dream
+        dreamBody.step(dt: dt, cue: dream) { self.random(0, 1) }
         feelings = Self.feelings(state: s, genome: genome, ambient: a, body: body, startle: startle,
                                  alert: alert, smile: smileGlow, surprise: surprise, previous: feelings, dt: dt)
         pose = makePose(state: s, ambient: a, body: body, date: date, dt: dt)
@@ -543,6 +551,7 @@ final class ExpressionEngine {
             drift += (want - drift) * Float(min(dt / 4, 1))
         }
         q.drift = drift
+        if let dream { dreamBody.apply(to: &q, cue: dream) }
         return q
     }
 
@@ -599,7 +608,8 @@ final class ExpressionEngine {
             }
         }
         // Asleep: slow embers on the canals.
-        let ember = asleep ? 0.8 : f.sleepy * 0.6
+        let dreaming = dream?.level ?? 0
+        let ember = (asleep ? 0.8 : f.sleepy * 0.6) * (1 - 0.6 * dreaming)
         L.c = SIMD4<Float>(Float(ember), Float(songLevel), Float(songAngle), Float(song?.hue ?? 0.5))
 
         // Firsts: one flash of everything.
@@ -620,7 +630,8 @@ final class ExpressionEngine {
             var h = Fnv1a()
             for id in thought.memoryRefs.sorted() { h.add(id) }
             let bits = Float(h.value & 0xFF_FFFF)
-            L.e = SIMD4<Float>(Float(level * (asleep ? 0.6 : 1)), bits, Float(thought.tone), Float(time * 0.05))
+            L.e = SIMD4<Float>(Float(level * (asleep ? 0.6 : 1) * (1 - dreaming)), bits, Float(thought.tone),
+                               Float(time * 0.05))
         }
 
         // Colour: valence warms or cools; unease drains colour and makes it flicker; warmth and
@@ -640,6 +651,8 @@ final class ExpressionEngine {
         let glow = min(glowRaw, 1.2)
         L.f = SIMD4<Float>(Float(min(max(warm, -1), 1)), Float(desat), Float(gain), Float(glow))
         L.g = SIMD4<Float>(Float(body.eyeContact) * Float(1 - f.afraid), Float(noteBright), 0, 0)
+        // A dream: its constellations, over everything else (DreamLight.swift).
+        dream?.encode(into: &L, gain: 1)
         return L
     }
 }

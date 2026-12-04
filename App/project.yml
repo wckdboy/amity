@@ -96,6 +96,8 @@ targets:
       - path: Phren/Senses/Hearing.swift
       - path: Phren/Body.swift
       - path: Phren/Expression.swift
+      - path: Phren/Dreams.swift
+      - path: Phren/DreamLight.swift
       - path: Phren/Flora.swift
       - path: Phren/Meshes.swift
       - path: Phren/Renderer.swift
