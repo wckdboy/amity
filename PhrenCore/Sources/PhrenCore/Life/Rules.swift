@@ -17,7 +17,7 @@ public protocol LifeRules {
 
 public enum Rules {
     /// The version new Phrens are born under.
-    public static let current = RulesV1.version
+    public static let current = RulesV2.version
 
     public static func forVersion(_ version: Int) throws -> any LifeRules.Type {
         switch version {

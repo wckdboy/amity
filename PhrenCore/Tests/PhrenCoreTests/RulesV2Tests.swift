@@ -4,6 +4,14 @@ import Testing
 
 @Suite("RulesV2: migration")
 struct RulesV2MigrationTests {
+    @Test func newPhrensHatchUnderRulesV2WithAMind() {
+        let life = Life.hatch(from: Scenario.dusk)
+        #expect(Rules.current == 2)
+        #expect(life.ruleVersion == 2)
+        #expect(life.effectiveRuleVersion == 2)
+        #expect(life.state.mind != nil)
+    }
+
     @Test func migrationIsLoggedAndSwitchesRulesExactlyAtTheEvent() throws {
         var life = Life.hatch(from: Scenario.dusk, rules: RulesV1.self)
         try life.record(.sessionEnded, at: 600)
