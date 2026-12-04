@@ -50,6 +50,14 @@ final class SensorHub {
     private(set) var loudness = 0.0
     /// Whether a face is in front of the screen right now.
     private(set) var facePresent = false
+    /// Everything else the body reads live (hearing, the face, the phone in the hand, its
+    /// surroundings). Deliberately not observed: it changes many times a second and only the
+    /// renderer reads it, never SwiftUI. Nothing in it is stored or becomes an event.
+    @ObservationIgnored private(set) var live = Ambient()
+
+    /// Use the TrueDepth camera for the face (gaze, smile, blinks) where the phone has one. Off, the
+    /// face sense falls back to the plain front camera, which only sees whether someone is there.
+    private(set) var faceTracking: Bool
 
     /// Channels whose data leaves the device, and what leaves.
     static func leavesDevice(_ channel: Sense.Channel) -> String? {
@@ -72,6 +80,7 @@ final class SensorHub {
     @ObservationIgnored private(set) var previousStop: Date?
 
     @ObservationIgnored let location = LocationFix()
+    @ObservationIgnored private let surroundings = Surroundings()
     @ObservationIgnored private lazy var sources: [SenseSource] = [
         PowerSource(),
         MotionSource(),
@@ -85,8 +94,10 @@ final class SensorHub {
 
     private let defaults = UserDefaults.standard
     private static let lastStopKey = "senses.lastStop"
+    private static let faceTrackingKey = "senses.faceTracking"
 
     init() {
+        faceTracking = defaults.object(forKey: Self.faceTrackingKey) as? Bool ?? true
         for channel in Sense.Channel.allCases {
             let key = Self.enabledKey(channel)
             enabled[channel] = defaults.object(forKey: key) as? Bool ?? Self.defaultOn(channel)
@@ -124,6 +135,15 @@ final class SensorHub {
         previousStop = defaults.object(forKey: Self.lastStopKey) as? Date
         for channel in Sense.Channel.allCases { gates[channel] = SenseGate.forChannel(channel) }
         for source in sources { enqueueStart(source) }
+        // The surroundings last, once Motion & Fitness permission has been asked (the barometer
+        // needs it). They never ask for anything themselves.
+        let previous = chain
+        let generation = generation
+        chain = Task { [weak self] in
+            await previous?.value
+            guard let self, self.running, self.generation == generation else { return }
+            self.surroundings.start(hub: self, barometer: self.isEnabled(.motion), compass: self.isEnabled(.handling))
+        }
     }
 
     /// Stops all hardware at once. Nothing runs in the background.
@@ -134,6 +154,8 @@ final class SensorHub {
         chain?.cancel()
         chain = nil
         for source in sources { source.stop() }
+        surroundings.stop()
+        live = Ambient()
         for task in releases.values { task.cancel() }
         releases.removeAll()
         location.reset()
@@ -153,10 +175,22 @@ final class SensorHub {
         if paused {
             camera.stop()
             facePresent = false
+            clearFace()
             for c in camera.channels where isEnabled(c) { status[c] = .paused }
         } else {
             enqueueStart(camera)
         }
+    }
+
+    func setFaceTracking(_ on: Bool) {
+        guard faceTracking != on else { return }
+        faceTracking = on
+        defaults.set(on, forKey: Self.faceTrackingKey)
+        guard running, !cameraPaused, let camera = sources.first(where: { $0 is CameraSource }) else { return }
+        camera.stop()
+        facePresent = false
+        clearFace()
+        enqueueStart(camera)
     }
 
     private func enqueueStart(_ source: SenseSource) {
@@ -173,6 +207,11 @@ final class SensorHub {
                 return
             }
             for c in wanted { self.status[c] = .starting }
+            if source is CameraSource {
+                // Let the hatch camera (or another app's) let go of the hardware first.
+                try? await Task.sleep(for: .seconds(1.5))
+                guard self.running, self.generation == generation, !self.cameraPaused else { return }
+            }
             await source.start(wanted, hub: self)
             // Stopped (or restarted) while waiting for permission: undo.
             if !self.running || self.generation != generation || (source is CameraSource && self.cameraPaused) {
@@ -233,5 +272,28 @@ final class SensorHub {
     func updateFace(_ present: Bool) {
         guard running else { return }
         if facePresent != present { facePresent = present }
+    }
+
+    /// Everything the body reads live, as one value.
+    func ambient() -> Ambient {
+        var a = live
+        a.gravity = gravity
+        a.shake = userAcceleration
+        a.loudness = loudness
+        a.face = facePresent
+        return a
+    }
+
+    /// Changes live, view-only values. Ignored while the senses are stopped.
+    func updateLive(_ change: (inout Ambient) -> Void) {
+        guard running else { return }
+        change(&live)
+    }
+
+    private func clearFace() {
+        live.gaze = nil
+        live.smile = 0
+        live.surprise = 0
+        live.blink = 0
     }
 }

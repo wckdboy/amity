@@ -5,6 +5,7 @@ import SwiftUI
 struct InspectorView: View {
     @Environment(Store.self) private var store
     @Environment(SensorHub.self) private var senses
+    @Environment(Expressive.self) private var expressive
     @State private var replay: String?
     @State private var confirmingMigration = false
     @State private var forecast: Aliveness.Report?
@@ -55,6 +56,7 @@ struct InspectorView: View {
                             row("\(m.kind)", String(format: "%.2f%@", m.salience, m.pinned ? " pinned" : ""))
                         }
                     }
+                    expressionSection
                     Section {
                         ForEach(Sense.Channel.allCases, id: \.self) { channel in
                             senseRow(channel)
@@ -144,6 +146,27 @@ struct InspectorView: View {
             senses.setCameraPaused(true)
         }
         .onDisappear { senses.setCameraPaused(false) }
+    }
+
+    /// Its body language now, and the switches for what it does with it.
+    private var expressionSection: some View {
+        Section {
+            row("Feeling", expressive.feelings.isEmpty ? "–" : expressive.feelings)
+            row("Beat", expressive.beat)
+            row("Face", expressive.face)
+            row("The phone", expressive.phone)
+            if !expressive.reaction.isEmpty { row("Last reaction", expressive.reaction) }
+            Toggle("Haptics", isOn: Binding(get: { expressive.hapticsOn }, set: { expressive.hapticsOn = $0 }))
+            Toggle("Voice", isOn: Binding(get: { expressive.voiceOn }, set: { expressive.voiceOn = $0 }))
+            Toggle("Face tracking", isOn: Binding(get: { senses.faceTracking }, set: { senses.setFaceTracking($0) }))
+        } header: {
+            Text("Expression")
+        } footer: {
+            Text(
+                "Live while it is on screen, never kept. Face tracking uses the TrueDepth camera "
+                    + "for where you look and your expression; off, the front camera only notices "
+                    + "whether someone is there. The voice is very quiet and follows the silent switch.")
+        }
     }
 
     private func senseRow(_ channel: Sense.Channel) -> some View {

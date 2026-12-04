@@ -32,14 +32,24 @@ struct Camera: Sendable {
     var invViewProj: simd_float4x4
 
     init(aspect: Float, time: Double, tilt: CGVector, framing: Float, focus: SIMD3<Float>, focusSize: Float = 1) {
+        // A nature documentary: a slow orbit and dolly, never still, never fast; the eye a little
+        // below the creature and nearly level, so the bell reads in three-quarter view; the frame
+        // composed off-centre with room for its world below. As the creature comes toward the
+        // lens the camera swings aside, so an approach is seen from the side, not head-on.
         let t = Float(time)
-        let drift = SIMD3<Float>(0.25 * sin(t * 0.05), 0.15 * sin(t * 0.037 + 1.3), 0.2 * sin(t * 0.029 + 0.4))
+        let toward = min(max((focus.z + 1.0) / 2.0, 0), 1)
+        let orbit = 0.22 * sin(t * 0.021) + 0.1 * sin(t * 0.0071 + 1.7) + 0.55 * toward * (focus.x >= 0 ? -1 : 1)
+        let dolly = 9.6 + 0.7 * sin(t * 0.017 + 0.6) - 1.2 * toward
+        let lift = 0.15 * sin(t * 0.013 + 2.1)
         let parallax = SIMD3<Float>(Float(tilt.dx) * 0.9, Float(-tilt.dy) * 0.7, 0)
-        let wideEye = SIMD3<Float>(0, 0.4, 10.5) + drift + parallax
-        let wideTarget = SIMD3<Float>(0, -0.25, 0) + drift * 0.3
+        // Look between the creature and the middle of its world, so both are in frame.
+        let world = SIMD3<Float>(0, -1.4, -1.2)
+        let wideTarget = world + (focus - world) * 0.55 + SIMD3<Float>(0, 0.2, 0)
+        let wideEye = wideTarget + SIMD3<Float>(sin(orbit) * dolly, -0.35 + lift, cos(orbit) * dolly) + parallax
         // Close framing scales with the creature, so a planula and an elder both fill the shot.
         let k = max(focusSize, 0.35)
-        let closeEye = focus + SIMD3<Float>(0.3, 0.55, 4.2) * k + drift * 0.3 + parallax * 0.4
+        let closeOrbit = orbit * 0.6 + 0.35
+        let closeEye = focus + SIMD3<Float>(sin(closeOrbit) * 4.2, 0.25 + lift, cos(closeOrbit) * 4.2) * k + parallax * 0.4
         let closeTarget = focus + SIMD3<Float>(0, -0.45, 0) * k
         eye = wideEye + (closeEye - wideEye) * framing
         target = wideTarget + (closeTarget - wideTarget) * framing
@@ -121,6 +131,19 @@ struct FrameUniforms {
     var worldB = SIMD4<Float>()      // winter, ripple, 0, 0
     var look = SIMD4<Float>()        // pigment, iridescence, softness, gonad lobes
     var slosh = SIMD4<Float>()       // water offset x, y, turbulence, loudness
+    var creatureLight = SIMD4<Float>()  // world xyz, intensity
+    var creatureColor = SIMD4<Float>()  // rgb, range
+    /// The six flora patches' own glow as small lights: xyz, intensity; then rgb, range.
+    var floraLights = FrameUniforms.six
+    var floraColors = FrameUniforms.six
+    var flow = SIMD4<Float>()        // wake strength, vortex strength, vortex age, drift
+    var wakeAxis = SIMD4<Float>()    // direction the wake flows (behind the bell), bell radius
+    var vortex = SIMD4<Float>()      // world xyz of the last touch, 0
+    var surface = SIMD4<Float>()     // surface y, grid origin x, origin z, grid size
+    var daylight = SIMD4<Float>()    // light, dark, 0, 0
+
+    typealias Six = (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>)
+    static let six: Six = (SIMD4<Float>(), SIMD4<Float>(), SIMD4<Float>(), SIMD4<Float>(), SIMD4<Float>(), SIMD4<Float>())
 }
 
 enum Color3 {

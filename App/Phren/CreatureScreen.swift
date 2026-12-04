@@ -5,6 +5,7 @@ import SwiftUI
 struct CreatureScreen: View {
     @Environment(Store.self) private var store
     @Environment(SensorHub.self) private var senses
+    @Environment(Expressive.self) private var expressive
     @State private var bodyModel = BodyModel()
     @State private var touch = TouchReader()
     @State private var showingInspector = false
@@ -13,7 +14,7 @@ struct CreatureScreen: View {
         GeometryReader { geo in
             if let life = store.life {
                 ZStack {
-                    CreatureView(store: store, senses: senses, bodyModel: bodyModel)
+                    CreatureView(store: store, senses: senses, bodyModel: bodyModel, expressive: expressive)
                     Color.clear
                         .contentShape(Rectangle())
                         .gesture(

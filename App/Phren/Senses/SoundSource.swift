@@ -16,6 +16,8 @@ final class SoundSource: SenseSource {
     private var recent: [String] = []
     private var loudness = 0.0
     private var heardAnything = false
+    private var voice = 0.0
+    private var music = 0.0
 
     func start(_ channels: Set<Sense.Channel>, hub: SensorHub) async {
         self.hub = hub
@@ -36,23 +38,24 @@ final class SoundSource: SenseSource {
         }
         do {
             // Record-capable, mixing with whatever already plays, and never taking the route
-            // from headphones or the speaker.
-            try session.setCategory(
-                .playAndRecord, mode: .default,
-                options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP])
-            try session.setActive(true)
+            // from headphones or the speaker. Shared with Phren's voice (see `AudioRoute`).
+            try AudioRoute.shared.setListening(true)
             let listener = Listener(
                 level: { [weak self] rms in
                     Task { @MainActor in self?.heard(rms: rms) }
                 },
                 label: { [weak self] label, confidence in
                     Task { @MainActor in self?.heard(label: label, confidence: confidence) }
+                },
+                hearing: { [weak self] tempo, startle in
+                    let at = Date()
+                    Task { @MainActor in self?.heard(tempo: tempo, startle: startle, at: at) }
                 })
             try listener.start()
             self.listener = listener
             hub.report(.sound, .on)
         } catch {
-            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            try? AudioRoute.shared.setListening(false)
             hub.report(.sound, .unavailable)
         }
     }
@@ -65,7 +68,24 @@ final class SoundSource: SenseSource {
         recent.removeAll()
         loudness = 0
         heardAnything = false
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        voice = 0
+        music = 0
+        try? AudioRoute.shared.setListening(false)
+    }
+
+    /// Live, for the body only: a sudden loud sound, and the beat of music.
+    private func heard(tempo: Hearing.Tempo?, startle: Double?, at: Date) {
+        guard let hub else { return }
+        let musicNow = music
+        hub.updateLive { a in
+            if let startle { a.startle.fire(startle) }
+            // A beat counts when the classifier hears music, or the pulse is unmistakable.
+            if let t = tempo, t.confidence > 0.2, musicNow > 0.25 || t.confidence > 0.6 {
+                a.beat = Rhythm(bpm: t.bpm, anchor: at.addingTimeInterval(-t.sinceBeat), confidence: t.confidence)
+            } else {
+                a.beat = nil
+            }
+        }
     }
 
     private func heard(rms: Double) {
@@ -81,6 +101,15 @@ final class SoundSource: SenseSource {
     private func heard(label: String, confidence: Double) {
         guard let hub, heardAnything else { return }
         let kind = confidence >= 0.45 ? Self.kind(for: label) : nil
+        // Live: voices nearby, and music, eased over a few labels.
+        let isVoice = kind == "speech" || kind == "laughter"
+        voice += ((isVoice ? confidence : 0) - voice) * 0.4
+        music += ((kind == "music" ? confidence : 0) - music) * 0.4
+        let (v, m) = (voice, music)
+        hub.updateLive { a in
+            a.voice = v
+            a.music = m
+        }
         // A few seconds of agreement, so one cough doesn't change the room.
         recent.append(kind ?? (loudness < 0.3 ? "quiet" : "noise"))
         if recent.count > 4 { recent.removeFirst() }
@@ -144,10 +173,20 @@ private final class Listener: NSObject, SNResultsObserving, @unchecked Sendable 
     private let queue = DispatchQueue(label: "phren.senses.listen", qos: .utility)
     private let level: @Sendable (Double) -> Void
     private let label: @Sendable (String, Double) -> Void
+    private let hearing: @Sendable (Hearing.Tempo?, Double?) -> Void
+    /// Onsets, beat and startle; touched only on `queue`.
+    private var ear: Hearing?
+    private var lastReport = 0.0
+    private var sampleRate = 48_000.0
+    /// The end of the last gated buffer, in stream frames. Labels from windows that overlap it are
+    /// dropped, so its own voice (or the silence put in its place) never becomes a sound event.
+    private var gatedUntil: AVAudioFramePosition = -1
 
-    init(level: @escaping @Sendable (Double) -> Void, label: @escaping @Sendable (String, Double) -> Void) {
+    init(level: @escaping @Sendable (Double) -> Void, label: @escaping @Sendable (String, Double) -> Void,
+         hearing: @escaping @Sendable (Hearing.Tempo?, Double?) -> Void) {
         self.level = level
         self.label = label
+        self.hearing = hearing
     }
 
     struct NoInput: Error {}
@@ -166,20 +205,45 @@ private final class Listener: NSObject, SNResultsObserving, @unchecked Sendable 
         let request = try SNClassifySoundRequest(classifierIdentifier: .version1)
         try analyzer.add(request, withObserver: self)
         self.analyzer = analyzer
+        ear = Hearing(sampleRate: format.sampleRate)
+        sampleRate = format.sampleRate
         installTap(on: input, format: format)
         engine.prepare()
         try engine.start()
     }
 
     private func installTap(on input: AVAudioInputNode, format: AVAudioFormat) {
-        input.installTap(onBus: 0, bufferSize: 8192, format: format) { [weak self] buffer, time in
+        // About 40 ms per buffer at 48 kHz, so onsets and beats land close to when they sound.
+        input.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buffer, time in
             guard let self else { return }
-            self.level(Self.rms(buffer))
+            // While Phren itself makes a sound, everything it hears counts as silence.
+            let gated = VoiceGate.shared.isClosed
+            if !gated { self.level(Self.rms(buffer)) }
             let handoff = Handoff(buffer: buffer, frame: time.sampleTime)
             self.queue.async { [weak self] in
-                self?.analyzer?.analyze(handoff.buffer, atAudioFramePosition: handoff.frame)
+                self?.analyse(handoff, gated: gated)
             }
         }
+    }
+
+    /// On `queue`: the beat and startle, then classification. Gated audio is zeroed first, so
+    /// the classifier hears silence, not Phren.
+    private func analyse(_ handoff: Handoff, gated: Bool) {
+        let buffer = handoff.buffer
+        if let data = buffer.floatChannelData, buffer.frameLength > 0 {
+            let n = Int(buffer.frameLength)
+            if gated {
+                for c in 0..<Int(buffer.format.channelCount) { data[c].update(repeating: 0, count: n) }
+                gatedUntil = handoff.frame + AVAudioFramePosition(n)
+            }
+            let startle = ear?.feed(UnsafeBufferPointer(start: data[0], count: n), gated: gated)
+            let now = ProcessInfo.processInfo.systemUptime
+            if startle != nil || now - lastReport > 0.25 {
+                lastReport = now
+                hearing(ear?.tempo, startle)
+            }
+        }
+        analyzer?.analyze(buffer, atAudioFramePosition: handoff.frame)
     }
 
     func stop() {
@@ -188,6 +252,7 @@ private final class Listener: NSObject, SNResultsObserving, @unchecked Sendable 
         queue.sync {
             analyzer?.removeAllRequests()
             analyzer = nil
+            ear = nil
         }
     }
 
@@ -204,6 +269,8 @@ private final class Listener: NSObject, SNResultsObserving, @unchecked Sendable 
         guard let result = result as? SNClassificationResult,
             let top = result.classifications.first
         else { return }
+        let start = AVAudioFramePosition(CMTimeGetSeconds(result.timeRange.start) * sampleRate)
+        if start <= gatedUntil { return }
         label(top.identifier, top.confidence)
     }
 }

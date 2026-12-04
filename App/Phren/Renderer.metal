@@ -44,6 +44,15 @@ struct Uniforms {
     float4 worldB;      // winter, ripple, 0, 0
     float4 look;        // pigment, iridescence, softness, gonad lobes
     float4 slosh;       // water offset x, y, turbulence, loudness
+    float4 creatureLight;   // world xyz, intensity
+    float4 creatureColor;   // rgb, range
+    float4 floraLights[6];  // world xyz, intensity
+    float4 floraColors[6];  // rgb, range
+    float4 flow;            // wake, vortex, vortex age, drift
+    float4 wakeAxis;        // direction behind the bell, bell radius
+    float4 vortex;          // world xyz of the last touch
+    float4 surface;         // y, grid origin x, origin z, size
+    float4 daylight;        // light, dark
 };
 
 // MARK: Helpers
@@ -79,6 +88,63 @@ float3 environment(float3 d, constant Uniforms &U) {
     float s = max(dot(d, U.lightDir.xyz), 0.0);
     c += U.waterTop.rgb * 0.8 * pow(s, 6.0) + float3(0.6, 0.8, 1.0) * 0.3 * pow(s, 120.0);
     return c;
+}
+
+// Light from the creature and the glowing flora reaching point `p` with normal `n` (zero normal:
+// a particle, lit from every side). Soft falloff, wrapped diffuse.
+float3 livingLight(float3 p, float3 n, constant Uniforms &U) {
+    float3 sum = float3(0.0);
+    float3 d = U.creatureLight.xyz - p;
+    float r = U.creatureColor.w;
+    float fall = 1.0 / (1.0 + dot(d, d) / (r * r) * 4.0);
+    float wrap = length(n) > 0.0 ? saturate(dot(n, normalize(d)) * 0.6 + 0.4) : 1.0;
+    sum += U.creatureColor.rgb * U.creatureLight.w * fall * wrap;
+    for (int i = 0; i < 6; i++) {
+        float3 df = U.floraLights[i].xyz - p;
+        float rf = U.floraColors[i].w;
+        float ff = 1.0 / (1.0 + dot(df, df) / (rf * rf) * 4.0);
+        sum += U.floraColors[i].rgb * U.floraLights[i].w * ff;
+    }
+    return sum;
+}
+
+// The surface's height at world (x, z), from the wave simulation.
+float surfaceHeight(texture2d<float> h, float2 xz, constant Uniforms &U) {
+    constexpr sampler rep(filter::linear, address::repeat);
+    float2 uv = (xz - U.surface.yz) / U.surface.w;
+    return h.sample(rep, uv).r;
+}
+
+// Gradient and curvature of the surface at `xz`: where the surface curves inward, it focuses
+// light into a caustic below.
+float3 surfaceShape(texture2d<float> h, float2 xz, constant Uniforms &U) {
+    float e = U.surface.w / 64.0;
+    float c = surfaceHeight(h, xz, U);
+    float l = surfaceHeight(h, xz - float2(e, 0.0), U), r = surfaceHeight(h, xz + float2(e, 0.0), U);
+    float d = surfaceHeight(h, xz - float2(0.0, e), U), u = surfaceHeight(h, xz + float2(0.0, e), U);
+    return float3((r - l) / (2.0 * e), (u - d) / (2.0 * e), (l + r + d + u - 4.0 * c) / (e * e));
+}
+
+// Snow drifts on a slow curling current, is pushed back by the jet wake after each pulse, and
+// swirls round a touch. `Flow.offset` in Flora.swift is the same wake and vortex.
+float3 snowFlow(float3 p, constant Uniforms &U) {
+    float t = U.camPos.w;
+    float3 drift = float3(sin(p.y * 0.6 + t * 0.11) + 0.5 * sin(p.z * 1.3 - t * 0.07),
+                          0.5 * sin(p.z * 0.5 + t * 0.09),
+                          sin(p.x * 0.55 - t * 0.1) + 0.5 * sin(p.y * 1.1 + t * 0.05)) * U.flow.w;
+    float3 axis = U.wakeAxis.xyz;
+    float R = U.wakeAxis.w;
+    float3 rel = p - U.creatureLight.xyz;
+    float along = dot(rel, axis);
+    float3 across = rel - axis * along;
+    float side = exp(-dot(across, across) / sq(R * 1.4));
+    float ahead = saturate((along + R * 0.2) / (R * 1.2));
+    float fade = exp(-max(along, 0.0) / (R * 5.0));
+    float3 wake = axis * (U.flow.x * side * ahead * fade * R * 0.8);
+    float3 rv = p - U.vortex.xyz;
+    float3 viewAxis = normalize(U.creatureLight.xyz - U.camPos.xyz);
+    float3 swirl = cross(viewAxis, rv) * (U.flow.y * exp(-dot(rv, rv) / 0.8)) * 0.8;
+    return drift + wake + swirl;
 }
 
 struct FullscreenOut {
@@ -124,7 +190,8 @@ struct BackgroundOut {
     float depth [[depth(any)]];
 };
 
-fragment BackgroundOut backgroundFragment(FullscreenOut in [[stage_in]], constant Uniforms &U [[buffer(0)]]) {
+fragment BackgroundOut backgroundFragment(FullscreenOut in [[stage_in]], constant Uniforms &U [[buffer(0)]],
+                                          texture2d<float> waves [[texture(0)]]) {
     float2 ndc = float2(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
     float4 a = U.invViewProj * float4(ndc, 0.0, 1.0);
     float4 b = U.invViewProj * float4(ndc, 1.0, 1.0);
@@ -144,15 +211,44 @@ fragment BackgroundOut backgroundFragment(FullscreenOut in [[stage_in]], constan
             // Sand: dim, softly rippled, with caustics drifting over it.
             float ripple = 0.5 + 0.5 * sin(g.x * 3.1 + sin(g.y * 1.7) * 2.0) * sin(g.y * 2.3);
             float3 sand = (U.waterTop.rgb * 0.6 + float3(0.004, 0.0045, 0.005)) * (0.75 + 0.25 * ripple);
-            // Sound and a stirred surface make the caustics shimmer faster and brighter.
+            // Caustics: light focused by the surface far above. Follow the light up to the
+            // surface; its ripples bend the pattern and, where it curves inward, focus it brighter.
+            float3 L = U.lightDir.xyz;
+            float2 above = g + L.xz * (U.surface.x - seaY) / max(L.y, 0.2);
+            float3 shape = surfaceShape(waves, above, U);
+            float2 bent = g + shape.xy * 2.2 + U.slosh.xy * 0.3;
             float ct = U.camPos.w * (1.0 + 1.5 * U.seabed.w);
-            float c = caustic(g + U.slosh.xy * 0.3, ct) * 0.7 + caustic(g * 1.9 + 3.1, ct * 1.3) * 0.35;
+            float c = caustic(bent, ct) * 0.7 + caustic(bent * 1.9 + 3.1, ct * 1.3) * 0.35;
             c *= 1.0 + 0.8 * U.seabed.w;
-            sand += mix(float3(0.5, 0.75, 1.0), U.hue1.rgb, 0.3) * c * 0.05 * U.seabed.y;
+            c += saturate(-shape.z * 0.35) * 1.5;
+            float day = U.daylight.x;
+            sand += mix(float3(0.45, 0.8, 1.0), U.hue1.rgb, 0.3) * c * 0.06 * U.seabed.y * day;
+            // Its own light, and the flora's, on the sand.
+            sand += livingLight(p, float3(0.0, 1.0, 0.0), U) * float3(0.07, 0.065, 0.06);
             // The floor fades into the dark a few metres off: no horizon.
             col = mix(col, fogged(sand, t, U), exp(-max(t - 4.0, 0.0) * 0.18));
             float4 clip = U.viewProj * float4(p, 1.0);
             depthOut = clip.z / clip.w;
+        }
+    }
+    // The surface from below: from down here it is mostly a dark mirror; it shimmers where the
+    // ripples curve, and glints where a wave tilts toward the light. Only in daylight.
+    if (rd.y > 0.02) {
+        float ts = (U.surface.x - ro.y) / rd.y;
+        if (ts > 0.0 && ts < 60.0) {
+            float3 ps = ro + rd * ts;
+            float3 shape = surfaceShape(waves, ps.xz, U);
+            float3 n = normalize(float3(-shape.x * 0.35, 1.0, -shape.y * 0.35));
+            float day = U.daylight.x;
+            float shimmer = 0.5 + 0.5 * sin(ps.x * 2.1 + U.camPos.w * 0.4) * sin(ps.z * 1.7 - U.camPos.w * 0.3);
+            float3 under = U.waterTop.rgb * (1.2 + 0.6 * shimmer) * day;
+            under += U.waterTop.rgb * saturate(-shape.z * 0.25) * 4.0 * day;
+            float glint = pow(saturate(dot(n, normalize(U.lightDir.xyz - rd))), 600.0);
+            under += float3(0.9, 0.95, 1.0) * glint * 0.8 * day;
+            under += livingLight(ps, float3(0.0, -1.0, 0.0), U) * 0.01;
+            float f = exp(-ts * U.fog.w * 0.7) * smoothstep(0.02, 0.12, rd.y);
+            col = mix(col, under, f);
+            hitT = min(hitT, ts);
         }
     }
     // God rays: a short jittered march through the water toward what the ray hits.
@@ -165,7 +261,15 @@ fragment BackgroundOut backgroundFragment(FullscreenOut in [[stage_in]], constan
         float3 p = ro + rd * tt;
         acc += shafts(p, U) * exp(-tt * 0.07);
     }
-    col += (U.waterTop.rgb * 2.5 + float3(0.01, 0.015, 0.02)) * acc / steps * end * 0.12 * U.lightDir.w;
+    float dayRays = U.daylight.x * U.daylight.x;
+    col += (U.waterTop.rgb * 2.5 + float3(0.008, 0.016, 0.018)) * acc / steps * end * 0.14 * U.lightDir.w * dayRays;
+    // A faint haze of its own light in the water around it.
+    float3 toC = U.creatureLight.xyz - ro;
+    float tc = max(dot(toC, rd), 0.0);
+    float3 closest = ro + rd * min(tc, hitT);
+    float3 dc = U.creatureLight.xyz - closest;
+    float haze = U.creatureLight.w / (1.0 + dot(dc, dc) * 6.0);
+    col += U.creatureColor.rgb * haze * 0.035;
 
     BackgroundOut o;
     o.color = float4(col, 1.0);
@@ -227,6 +331,7 @@ fragment float4 objectFragment(ObjectOut in [[stage_in]], constant Uniforms &U [
         float weave = 0.5 + 0.5 * sin(atan2(in.local.z, in.local.x) * 40.0 + in.local.y * 30.0);
         c = hue * (0.25 + 0.9 * weave) + float3(1.0) * fres * 0.5;
     }
+    c += livingLight(in.world, N, U) * hue * 0.25;
     c *= in.params.y;
     c = fogged(c, length(U.camPos.xyz - in.world), U);
     return float4(c, 1.0);
@@ -250,6 +355,7 @@ vertex ParticleOut snowVertex(uint vid [[vertex_id]], uint iid [[instance_id]], 
     p.x += sin(t * 0.07 + fi) * 0.3;
     // Tilted, the water carries the snow; shaken, it swirls.
     p.xy += U.slosh.xy * (0.6 + 0.8 * hash11(fi * 3.3));
+    p += snowFlow(p, U);
     p += float3(sin(t * 3.1 + fi), sin(t * 2.7 + fi * 1.3), sin(t * 2.3 + fi * 0.7)) * U.slosh.z * 0.35;
     float3 toCam = U.camPos.xyz - p;
     float dist = length(toCam);
@@ -264,7 +370,10 @@ vertex ParticleOut snowVertex(uint vid [[vertex_id]], uint iid [[instance_id]], 
     o.position = U.viewProj * float4(w, 1.0);
     o.q = corner;
     float a = (0.35 + 0.4 * hash11(fi * 9.1)) / (1.0 + coc * 6.0) * exp(-dist * 0.05);
-    o.color = float4(mix(float3(0.75, 0.85, 1.0), U.hue1.rgb, 0.2) * a * 0.12, 0.0);
+    // Lit by daylight from above, and by the creature and flora when it passes near.
+    float3 lit = mix(float3(0.75, 0.85, 1.0), U.hue1.rgb, 0.2) * 0.16 * (0.2 + 0.8 * U.daylight.x);
+    lit += livingLight(p, float3(0.0), U) * (0.5 + 1.5 * U.daylight.y);
+    o.color = float4(lit * a, 0.0);
     return o;
 }
 
@@ -372,6 +481,9 @@ fragment float4 ribbonFragment(RibbonOut in [[stage_in]], constant Uniforms &U [
     float glow = in.color.w;
     float3 c = in.color.rgb * (0.08 + 0.5 * in.along * in.along + edge * 0.3) * glow * (0.6 + 0.4 * core);
     c += in.color.rgb * 0.04 * glow;
+    // Lit by the creature passing over, and brighter in the dark.
+    c += livingLight(in.world, float3(0.0), U) * in.color.rgb * 0.15;
+    c *= 0.7 + 0.6 * U.daylight.y;
     float alpha = (0.25 + 0.5 * core) * in.alpha * smoothstep(0.0, 0.08, glow);
     c = fogged(c, dist, U) * alpha;
     return float4(c, alpha * 0.6);
@@ -476,8 +588,111 @@ float3 gonadGlow(float2 xz, constant Uniforms &U) {
     return c;
 }
 
+// MARK: Expression light (the expression lane's one hook; see Expression.swift)
+
+// Body language in light: patterns over the canals and margin for each feeling, its song, firsts
+// and thoughts, then the mood's colour over all of the bell's own light. Must match the Swift
+// struct `ExpressionLight`. Bound at fragment buffer 1 for the bell.
+struct ExpressionLight {
+    float4 a;   // greeting level, greeting age, joy sparkle, curiosity sweep
+    float4 b;   // sweep angle, fear strobe, contented wave, wave phase
+    float4 c;   // sleepy ember, song level, song angle, song hue
+    float4 d;   // first flash, first age, beat shimmer, blink
+    float4 e;   // thought level, thought pattern bits, thought tone, thought turn
+    float4 f;   // warm (+) / cool (-), desaturate, gain, inner glow
+    float4 g;   // eye contact, song note brightness, 0, 0
+    float4 h;
+};
+
+float3 expressionLight(float3 L, BellOut in, float canal, float ring, constant Uniforms &U, constant ExpressionLight &X) {
+    float t = U.camPos.w;
+    float s = in.s, th = in.theta;
+    // Patterns show along the canals and the margin, and faintly everywhere.
+    float lines = canal * 1.4 + ring + 0.04;
+    float3 warmC = float3(1.0, 0.7, 0.4);
+    float3 E = float3(0.0);
+    // Greeting: three rings running from the apex to the margin.
+    if (X.a.x > 0.001) {
+        float g = 0.0;
+        for (int k = 0; k < 3; k++) {
+            float r = X.a.y * 0.7 - float(k) * 0.22;
+            g += exp(-sq((s - r) / 0.05)) * step(0.0, r);
+        }
+        E += mix(U.hue2.rgb, float3(1.0, 0.9, 0.75), 0.4) * g * X.a.x * lines * 1.6;
+    }
+    // Joy: sparkles twinkling over the bell; more of them, the more joy.
+    if (X.a.z > 0.001) {
+        float2 cellJ = float2(th / TAU * 24.0, s * 10.0);
+        float hj = hash21(floor(cellJ));
+        // A point of light inside its cell, at a place of its own, never the cell's square.
+        float2 at = float2(hash11(hj * 91.0), hash11(hj * 37.0)) * 0.6 + 0.2;
+        float2 dj = (fract(cellJ) - at) * float2(1.0, 0.6);
+        float spark = exp(-dot(dj, dj) / 0.012);
+        float tw = pow(saturate(sin(t * (3.0 + 4.0 * hj) + hj * 40.0)), 8.0);
+        float3 sc = mix(spectrum(fract(hj * 3.0 + t * 0.1)), float3(1.0, 0.9, 0.6), 0.4);
+        E += sc * spark * tw * step(1.0 - X.a.z * 0.6, hj) * (0.3 + lines) * 2.2;
+    }
+    // Curiosity: a scanning sweep around the bell.
+    if (X.a.w > 0.001) {
+        float dS = abs(fract((th - X.b.x) / TAU + 0.5) - 0.5) * TAU;
+        E += float3(0.35, 0.85, 1.0) * exp(-sq(dS / 0.3)) * X.a.w * lines * 1.3;
+    }
+    // Fear: a low, irregular strobe of blue-white (its rate and depth are capped in Swift).
+    E += float3(0.6, 0.8, 1.0) * X.b.y * (canal * 1.2 + ring * 0.8) * 0.9;
+    // Contentment: one slow, wide band breathing down the bell.
+    if (X.b.z > 0.001) {
+        float band = exp(-sq((fract(s * 0.9 - X.b.w) - 0.5) / 0.18));
+        E += mix(U.hue0.rgb, warmC, 0.4) * band * X.b.z * (0.03 + lines * 0.5);
+    }
+    // Sleepy: slow embers on the canals.
+    if (X.c.x > 0.001) {
+        float he = hash11(floor(th / TAU * 16.0) * 13.0 + floor(s * 6.0));
+        float glowE = 0.5 + 0.5 * sin(t * (0.3 + 0.4 * he) + he * 30.0);
+        E += float3(1.0, 0.38, 0.12) * pow(glowE, 4.0) * step(0.55, he) * X.c.x * (canal * 2.0 + ring * 0.6 + 0.1) * 1.2;
+    }
+    // Its song: each note lights its own place round the margin, in its own hue.
+    if (X.c.y > 0.001) {
+        float dN = abs(fract((th - X.c.z) / TAU + 0.5) - 0.5) * TAU;
+        float3 sc = spectrum(fract(X.c.w + X.c.z / TAU * 0.5));
+        E += sc * exp(-sq(dN / 0.45)) * X.c.y * X.g.y * (ring * 1.5 + canal + 0.1 * (1.0 - s)) * 1.6;
+    }
+    // A first: everything flashes once, from the apex outward.
+    if (X.d.x > 0.001) {
+        float front = exp(-sq((s - X.d.y * 0.6) / 0.15));
+        E += spectrum(fract(s * 0.8 + th / TAU)) * (front + 0.3) * X.d.x * (0.4 + lines) * 1.5;
+    }
+    // The beat: a shimmer through the margin and canals.
+    E += spectrum(fract(th / TAU * 2.0 + t * 0.3)) * X.d.z * (ring * 1.4 + canal * 0.8) * 0.9;
+    // A thought: a constellation from the memories it is about, warm or cool by its tone.
+    if (X.e.x > 0.001) {
+        uint bits = uint(X.e.y);
+        float around = fract(th / TAU + X.e.w);
+        uint seg = uint(around * 12.0) % 12u;
+        uint row = s < 0.55 ? 0u : 1u;
+        float on = float((bits >> (seg + 12u * row)) & 1u);
+        float spot = exp(-sq((fract(around * 12.0) - 0.5) / 0.14)) * exp(-sq((s - (row == 0u ? 0.35 : 0.72)) / 0.06));
+        float3 tc = mix(float3(0.45, 0.6, 1.0), float3(1.0, 0.75, 0.45), 0.5 + 0.5 * X.e.z);
+        // Each lit place breathes on its own slow clock, so the constellation seems to think.
+        float breathe = 0.6 + 0.4 * sin(t * 0.9 + float(seg) * 1.7 + float(row) * 2.3);
+        E += tc * on * spot * breathe * X.e.x * 3.0;
+    }
+    // Eye contact: a soft glow when you look at it. Warmth: a glow from within.
+    E += mix(U.hue2.rgb, float3(1.0), 0.3) * X.g.x * (ring * 0.6 + canal * 0.3) * 0.8;
+    E += warmC * mix(U.hue0.rgb, float3(1.0), 0.5) * X.f.w * (1.0 - 0.6 * s) * 0.02 * (1.0 + in.side);
+
+    float3 c = L + E;
+    // The mood's colour: warm or cool, drained by unease, brightened or dimmed.
+    float w = X.f.x;
+    c *= float3(1.0 + 0.22 * w, 1.0 + 0.04 * w, 1.0 - 0.22 * w);
+    float grey = dot(c, float3(0.2126, 0.7152, 0.0722));
+    c = mix(c, float3(grey), X.f.y);
+    // A blink echoes yours: the margin dims for a moment.
+    c *= 1.0 - X.d.w * 0.7 * ring;
+    return max(c * X.f.z, 0.0);
+}
+
 // Light of the bell's own: iridescent canals, the glowing notched margin, gonads, touch light.
-float3 bellEmission(BellOut in, float nv, constant Uniforms &U) {
+float3 bellEmission(BellOut in, float nv, constant Uniforms &U, constant ExpressionLight &X) {
     float R = U.bellA.x;
     float3 L = float3(0.0);
     float3 o = in.object;
@@ -517,6 +732,15 @@ float3 bellEmission(BellOut in, float nv, constant Uniforms &U) {
     float3 marginC = mix(mix(U.hue2.rgb, lum, 0.45), film, 0.1 + 0.5 * vivid);
     float own = 0.5 + 0.6 * glow + night * 0.4 + sleeping * 0.3;
     L += marginC * (ring * 0.9 * (1.0 - 0.7 * arms) + bead * (2.0 + 2.0 * arms)) * U.bellE.x * own * (0.6 + 0.6 * max(U.bellC.x, 0.0)) * 1.4;
+    // The ephyra: light runs out along each of its eight arms to the glowing rhopalia at the tips.
+    if (arms > 0.01) {
+        float a8 = fract(in.theta * 8.0 / TAU + 0.5) - 0.5;
+        float armLine = exp(-sq(a8 / 0.03));
+        float run = pow(saturate(0.5 + 0.5 * sin(TAU * (in.s * 1.6 - t * 0.45))), 4.0);
+        float3 armC = mix(mix(U.hue2.rgb, lum, 0.5), film, 0.3);
+        L += armC * armLine * (0.2 + 1.3 * run) * arms * smoothstep(0.1, 0.3, in.s);
+        L += armC * exp(-sq((in.s - 0.97) / 0.05)) * exp(-sq(a8 / 0.08)) * arms * (1.5 + 0.8 * max(U.bellC.x, 0.0));
+    }
 
     // Gonads on the subumbrella near the top: seen directly on the inner surface.
     if (in.side > 0.5 && U.look.w > 0.5) { L += gonadGlow(o.xz, U) * U.bellE.y * (0.15 + 0.15 * glow) * (1.0 + 0.7 * U.touch2.y); }
@@ -537,15 +761,16 @@ float3 bellEmission(BellOut in, float nv, constant Uniforms &U) {
     L += lum * (canal * 0.9 + ring * 0.8 + 0.07) * flood;
     // The young ephyra glows softly on its own.
     L += mix(U.hue0.rgb, float3(0.6, 0.9, 1.0), 0.5) * 0.02 * arms * (0.6 + 0.4 * glow);
-    return L;
+    return expressionLight(L, in, canal, ring, U, X);
 }
 
 // Back faces (the far wall and the inside of the near wall): their light, dimmed by the jelly in
 // front, laid over the scene before the front faces refract it.
-fragment float4 bellBackFragment(BellOut in [[stage_in]], constant Uniforms &U [[buffer(0)]]) {
+fragment float4 bellBackFragment(BellOut in [[stage_in]], constant Uniforms &U [[buffer(0)]],
+                                 constant ExpressionLight &X [[buffer(1)]]) {
     float3 V = normalize(U.camPos.xyz - in.world);
     float nv = saturate(abs(dot(normalize(in.normal), V)));
-    float3 e = bellEmission(in, nv, U) * 0.45;
+    float3 e = bellEmission(in, nv, U, X) * 0.45;
     float alpha = (0.05 + 0.08 * in.wall) * (1.0 - U.mood4.z);
     return float4(e * (1.0 - U.mood4.z), alpha);
 }
@@ -553,7 +778,7 @@ fragment float4 bellBackFragment(BellOut in [[stage_in]], constant Uniforms &U [
 // Front faces: glass. Screen-space refraction of the scene with dispersion, Fresnel reflection,
 // absorption tinted by the genome, light through the gonads, and the bell's own light.
 fragment float4 bellFrontFragment(BellOut in [[stage_in]], constant Uniforms &U [[buffer(0)]],
-                                  texture2d<float> scene [[texture(0)]]) {
+                                  constant ExpressionLight &X [[buffer(1)]], texture2d<float> scene [[texture(0)]]) {
     constexpr sampler lin(filter::linear, address::clamp_to_edge);
     float3 N = normalize(in.normal);
     float3 V = normalize(U.camPos.xyz - in.world);
@@ -565,13 +790,24 @@ fragment float4 bellFrontFragment(BellOut in [[stage_in]], constant Uniforms &U 
     float3 vn = (U.view * float4(N, 0.0)).xyz;
     float thick = in.wall + (1.0 - nv) * 0.6;
     float2 off = vn.xy * float2(1.0, -1.0) * (0.018 + 0.05 * thick) * R;
-    float3 refr = float3(scene.sample(lin, uv - off * 0.92).r,
+    // Dispersion grows toward the edges, where the glass is seen at a slant.
+    float spread = 0.06 + 0.16 * (1.0 - nv);
+    float3 refr = float3(scene.sample(lin, uv - off * (1.0 - spread)).r,
                          scene.sample(lin, uv - off).g,
-                         scene.sample(lin, uv - off * 1.1).b);
+                         scene.sample(lin, uv - off * (1.0 + spread)).b);
     float3 tint = mix(float3(1.0), mix(U.hue1.rgb, U.hue0.rgb, 0.5 + 0.3 * U.look.x), 0.08 + 0.08 * U.mood3.x + 0.45 * U.look.x);
     float milk = U.mood4.x;
     float3 absorb = exp(-thick * (0.25 + 0.5 * milk + 0.8 * U.look.x) * (1.0 - tint) * 2.0);
-    float3 c = refr * absorb * (1.0 - 0.1 * thick * milk);
+    // The young star is clearer glass: less milk, less absorption.
+    float clear = 1.0 - 0.6 * U.bellC.y;
+    absorb = mix(float3(1.0), absorb, clear);
+    float3 c = refr * absorb * (1.0 - 0.1 * thick * milk * clear);
+    // Subsurface: daylight from above scatters forward through the jelly toward the eye, and its
+    // own lamp glows inside the mesoglea, deeper where it is thicker.
+    float3 inner = mix(U.hue0.rgb, U.hue1.rgb, 0.5);
+    float forward = pow(saturate(dot(-V, -U.lightDir.xyz) * 0.5 + 0.5), 4.0);
+    c += inner * thick * forward * 0.06 * U.daylight.x * U.lightDir.w;
+    c += U.creatureColor.rgb * U.creatureLight.w * thick * 0.05 * (0.5 + 0.5 * U.daylight.y);
     // Mesoglea scatters a little light; elders gather a warm patina.
     c += mix(float3(0.7, 0.82, 0.95), U.hue0.rgb, 0.25) * thick * (0.015 + 0.03 * milk) * (0.6 + 0.4 * U.mood3.w);
     float speck = 0.5 + 0.25 * sin(in.object.x * 9.0 + sin(in.object.z * 7.0)) + 0.25 * sin(in.object.z * 11.0 + in.object.y * 5.0);
@@ -603,13 +839,15 @@ fragment float4 bellFrontFragment(BellOut in [[stage_in]], constant Uniforms &U 
         c += col * (len / 8.0) / (hg * 1.77) * gain * (0.6 + 0.4 * U.mood3.x) * 0.4;
     }
 
-    c += bellEmission(in, nv, U);
+    c += bellEmission(in, nv, U, X);
     // Fresnel: the water and the light above, mirrored at grazing angles; a sharp highlight.
     float fres = 0.02 + 0.98 * pow(1.0 - nv, 5.0);
     float3 refl = environment(reflect(-V, N), U);
     c += refl * fres * 1.4;
     float3 Hh = normalize(U.lightDir.xyz + V);
     c += float3(1.0, 0.97, 0.92) * pow(saturate(dot(N, Hh)), 900.0) * 0.8;
+    // Wet: a broad soft sheen under the sharp highlight, and its own light caught on the surface.
+    c += float3(0.8, 0.9, 1.0) * pow(saturate(dot(N, Hh)), 48.0) * 0.05 * U.daylight.x;
     // Rim of thin film at grazing angles: the glass catching colour.
     c += thinFilm(420.0 + 120.0 * in.s, nv) * pow(1.0 - nv, 3.0) * 0.18 * U.look.y;
     float alpha = 1.0 - U.mood4.z;
@@ -708,7 +946,7 @@ fragment float4 planulaFragment(PlanulaOut in [[stage_in]], constant Uniforms &U
 
 // Cilia: instanced hairs over the planula, beating in a metachronal wave that throws rainbow.
 vertex RibbonOut ciliumVertex(uint vid [[vertex_id]], uint iid [[instance_id]], constant Uniforms &U [[buffer(0)]]) {
-    float count = 700.0;
+    float count = 1100.0;
     float fi = float(iid);
     float y = 1.0 - 2.0 * (fi + 0.5) / count;
     float r = sqrt(max(1.0 - y * y, 0.0));
@@ -726,7 +964,7 @@ vertex RibbonOut ciliumVertex(uint vid [[vertex_id]], uint iid [[instance_id]], 
     float3 w = (U.bellModel * float4(p + off, 1.0)).xyz;
     float3 toCam = normalize(U.camPos.xyz - w);
     float3 dirW = normalize((U.bellModel * float4(n + tangent * beat * u, 0.0)).xyz);
-    float3 side = normalize(cross(dirW, toCam)) * c * 0.012 * (1.0 - u * 0.7);
+    float3 side = normalize(cross(dirW, toCam)) * c * 0.007 * (1.0 - u * 0.6);
     float sgn = (vid & 1) ? 1.0 : -1.0;
     w += side * sgn;
     RibbonOut o;
@@ -745,6 +983,8 @@ fragment float4 ciliumFragment(RibbonOut in [[stage_in]], constant Uniforms &U [
     float fw = fract(in.kind * -0.75 + 0.5 - U.mood4.w);
     float crest = smoothstep(0.0, 0.25, fw) * smoothstep(0.6, 0.3, fw);
     float3 c = float3(0.7, 0.85, 1.0) * 0.12 + spectrum(fract(fw / 0.6 + in.along * 0.3)) * crest * 0.9;
+    // Each cilium's tip catches the light.
+    c += float3(0.85, 0.95, 1.0) * smoothstep(0.7, 1.0, in.along) * 0.35;
     float a = core * in.alpha * (1.0 - in.along * 0.5) * 0.5;
     return float4(c * a, 0.0);
 }

@@ -4,6 +4,7 @@ import SwiftUI
 struct PhrenApp: App {
     @State private var store = Store()
     @State private var senses = SensorHub()
+    @State private var expressive = Expressive()
     @Environment(\.scenePhase) private var phase
 
     var body: some Scene {
@@ -11,6 +12,7 @@ struct PhrenApp: App {
             RootView()
                 .environment(store)
                 .environment(senses)
+                .environment(expressive)
                 .preferredColorScheme(.dark)
                 .persistentSystemOverlays(.hidden)
         }
