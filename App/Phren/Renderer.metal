@@ -637,9 +637,145 @@ struct ExpressionLight {
     float4 d;   // first flash, first age, beat shimmer, blink
     float4 e;   // thought level, thought pattern bits, thought tone, thought turn
     float4 f;   // warm (+) / cool (-), desaturate, gain, inner glow
-    float4 g;   // eye contact, song note brightness, 0, 0
-    float4 h;
+    float4 g;   // eye contact, song note brightness, dream segment, dream seed
+    float4 h;   // dream: level, clock, tone, packed motifs and shape (DreamLight.swift)
 };
+
+// MARK: Dreams (Dreams.swift, DreamLight.swift)
+
+// A soft point of light seen through milky tissue: a core and a wide halo.
+float dreamGlow(float2 p, float2 c, float r) {
+    float2 d = p - c;
+    float k = dot(d, d) / (r * r);
+    return exp(-k) + 0.15 * exp(-k / 6.0);
+}
+float2 dreamRot(float2 p, float a) { float c = cos(a), s = sin(a); return float2(c * p.x - s * p.y, s * p.x + c * p.y); }
+
+// One remembered moment as light inside the body, on a chart that faces the camera (x across,
+// y up, the body's middle at 0, its silhouette near |x| = 1). rgb is light added; w darkens the
+// body's own light (a scare). f: 0..1 through the moment.
+float4 dreamMotif(uint m, float2 q, float f, float clock, float seed, float3 toneC, constant Uniforms &U) {
+    float bloom = smoothstep(0.0, 0.3, f);
+    float a0 = seed * 0.37;
+    float3 c = float3(0.0);
+    float dim = 0.0;
+    float3 milk = float3(1.0, 0.9, 0.95);
+    if (m == 0u) {
+        // Its hatching: its own palette, the colours of that moment, swirling in soft points.
+        float r = length(q), a = atan2(q.y, q.x);
+        float band = exp(-sq((fract(a / TAU * 3.0 + r * 1.4 - clock * 0.05) - 0.5) / 0.2));
+        float2 cell = float2(a / TAU * 18.0, r * 6.0);
+        float h = hash21(floor(cell) + seed);
+        float2 d = fract(cell) - (float2(hash11(h * 91.0), hash11(h * 37.0)) * 0.6 + 0.2);
+        float pt = exp(-dot(d, d) / 0.05);
+        float k = fract(a / TAU + clock * 0.02 + r * 0.5) * 3.0;
+        float3 pal = k < 1.0 ? mix(U.hue0.rgb, U.hue1.rgb, k)
+                   : (k < 2.0 ? mix(U.hue1.rgb, U.hue2.rgb, k - 1.0) : mix(U.hue2.rgb, U.hue0.rgb, k - 2.0));
+        pal = mix(pal / max(max(pal.r, max(pal.g, pal.b)), 0.05), milk, 0.25);
+        c = pal * band * (0.25 + 1.2 * pt) * smoothstep(1.1, 0.2, r) * bloom;
+    } else if (m == 1u) {
+        // A touch: a warm hand blooming open, a palm and five fingers of light.
+        float2 palm = dreamRot(float2(0.18, 0.0), a0) + float2(0.0, -0.15);
+        float sz = 0.12 + 0.1 * bloom;
+        float g = exp(-dot(q - palm, q - palm) / sq(sz * 1.1)) * 0.6;
+        float ang[5] = {-1.25, -0.42, -0.12, 0.18, 0.5};
+        float len[5] = {0.65, 0.95, 1.05, 0.95, 0.75};
+        for (int k = 0; k < 5; k++) {
+            float2 d = dreamRot(float2(0.0, 1.0), ang[k]);
+            for (int j = 1; j <= 3; j++) {
+                g += dreamGlow(q, palm + d * sz * (0.9 + 1.6 * len[k] * float(j) / 3.0), 0.035) * 0.8;
+            }
+        }
+        c = mix(float3(1.0, 0.66, 0.5), toneC, 0.25) * g * bloom * (0.85 + 0.15 * sin(clock * 1.3));
+    } else if (m == 2u) {
+        // Being held or rocked: a slow wave of light swaying from side to side.
+        float sway = 0.45 * sin(clock * 0.55);
+        float y = -0.05 + 0.16 * sin(3.0 * (q.x - sway) + 0.8 * sin(clock * 0.55));
+        float line = exp(-sq((q.y - y) / 0.1));
+        float beads = 0.45 + 0.55 * pow(0.5 + 0.5 * sin(q.x * 14.0 - clock * 0.6), 4.0);
+        c = mix(float3(0.85, 0.7, 1.0), toneC, 0.35) * line * beads * exp(-sq((q.x - sway) / 0.7)) * bloom * 1.2;
+    } else if (m == 3u) {
+        // A reunion: two lights drifting together, then one glow.
+        float sep = 0.75 * (1.0 - smoothstep(0.05, 0.6, f));
+        float meet = smoothstep(0.55, 0.85, f);
+        float2 mid = float2(0.0, 0.05 * sin(a0));
+        float g1 = 0.0, g2 = 0.0;
+        for (int k = 0; k < 4; k++) {
+            float back = float(k) * 0.07 * (1.0 - meet), w = 1.0 - float(k) * 0.22;
+            g1 += dreamGlow(q, mid + float2(-sep - back, 0.06 * sin(clock + float(k))), 0.07) * w;
+            g2 += dreamGlow(q, mid + float2(sep + back, 0.06 * sin(clock * 1.1 + float(k))), 0.07) * w;
+        }
+        float joined = dreamGlow(q, mid, 0.12 + 0.18 * meet) * meet;
+        c = mix(U.hue0.rgb, float3(1.0, 0.75, 0.7), 0.6) * g1 + mix(U.hue2.rgb, float3(0.8, 0.8, 1.0), 0.6) * g2;
+        c = (c + milk * joined * 1.4) * bloom;
+    } else if (m == 4u) {
+        // A scare: the body's light sinks and flickers, slowly and softly, a few cold glints.
+        float x = clock * 1.8;
+        float n = mix(hash11(floor(x) + seed), hash11(floor(x) + 1.0 + seed), smoothstep(0.0, 1.0, fract(x)));
+        dim = (0.3 + 0.3 * n) * bloom;
+        float2 cell = q * 3.5;
+        float h = hash21(floor(cell) + seed * 3.0);
+        float2 d = fract(cell) - 0.5;
+        float spark = exp(-dot(d, d) / 0.03) * step(0.75, h) * pow(saturate(sin(clock * (1.0 + 2.0 * h) + h * 30.0)), 4.0);
+        c = float3(0.45, 0.55, 1.0) * spark * 0.6 * bloom;
+    } else if (m == 5u) {
+        // Being stroked: a soft band of light passing slowly across it.
+        float centre = -1.2 + 2.4 * fract(clock * 0.07 + seed * 0.1);
+        float band = exp(-sq((q.x + 0.3 * q.y - centre) / 0.18));
+        c = mix(float3(1.0, 0.72, 0.82), toneC, 0.35) * band * smoothstep(1.2, 0.3, abs(q.y)) * bloom;
+    } else if (m == 6u) {
+        // Sleep: embers rising slowly through it.
+        float g = 0.0;
+        for (int k = 0; k < 10; k++) {
+            float hk = hash11(float(k) * 7.1 + seed);
+            float y = fract(hash11(float(k) * 3.3 + seed) + clock * 0.03);
+            g += dreamGlow(q, float2((hk - 0.5) * 1.4, y * 2.0 - 1.0), 0.06) * sin(3.14159 * y);
+        }
+        c = mix(float3(1.0, 0.55, 0.4), toneC, 0.4) * g * bloom * 0.8;
+    } else {
+        // Something it made or noticed: a small cluster of lights, twinkling slowly.
+        float g = 0.0;
+        for (int k = 0; k < 7; k++) {
+            float hk = hash11(float(k) * 5.7 + seed);
+            float2 at = (float2(hash11(hk * 19.0), hash11(hk * 43.0)) - 0.5) * 1.0;
+            g += dreamGlow(q, at, 0.05) * (0.5 + 0.5 * sin(clock * (0.8 + hk) + hk * 20.0));
+        }
+        c = mix(toneC, milk, 0.3) * g * bloom;
+    }
+    return float4(c, dim);
+}
+
+// The dream inside the body: the moment on stage, moved by the dream's shape, fading as the next
+// comes. q: the camera-facing chart; s: 0 top to 1 bottom; mass: how much glowing tissue is
+// there. Added to the body's light L; a scare darkens it instead.
+float3 dreamLight(float3 L, float2 q, float s, float mass, constant Uniforms &U, constant ExpressionLight &X) {
+    float clock = X.h.y, t = U.camPos.w, level = X.h.x;
+    uint packed = uint(X.h.w);
+    uint n = ((packed >> 9) & 3u) + 1u, shape = (packed >> 11) & 7u;
+    float seg = X.g.z;
+    uint i = uint(floor(seg)) % n;
+    float f = fract(seg);
+    uint m = (packed >> (3u * i)) & 7u;
+    float seed = X.g.w + float(i) * 17.0;
+    float3 toneC = mix(float3(0.55, 0.6, 1.0), float3(1.0, 0.62, 0.68), 0.5 + 0.5 * X.h.z);
+    float gain = 1.0;
+    // The shape: turning and coming back, sinking, circling, drifting.
+    if (shape == 0u) { q = dreamRot(q, -0.5 * sin(clock * 0.22)); }
+    if (shape == 1u) { float fall = fract(clock * 0.05); q.y += 0.5 * fall; gain = 0.35 + 0.65 * sin(3.14159 * fall); }
+    if (shape == 3u) { q = dreamRot(q, -clock * 0.3); }
+    if (shape == 4u) { q = dreamRot(q, -clock * 0.04) + 0.06 * float2(sin(clock * 0.1), cos(clock * 0.13)); }
+    float4 d = dreamMotif(m, q, f, clock, seed, toneC, U) * (1.0 - smoothstep(0.82, 1.0, f));
+    float3 E = d.rgb * gain * mass * 0.75;
+    // Warmth: a glow breathing from within. Rain: soft drops of light sinking through it.
+    if (shape == 2u) { E += float3(1.0, 0.7, 0.6) * (1.0 - 0.6 * s) * mass * (0.12 + 0.06 * sin(clock * 0.5)); }
+    if (shape == 5u) {
+        float col = floor(q.x * 5.0);
+        float drop = 1.0 - 2.0 * fract(t * 0.1 + hash11(col * 3.1 + X.g.w));
+        float across = exp(-sq((fract(q.x * 5.0) - 0.5) / 0.18));
+        E += toneC * exp(-sq((q.y - drop) / 0.08)) * across * mass * 0.45;
+    }
+    return (E - L * d.w) * level;
+}
 
 float3 expressionLight(float3 L, BellOut in, float canal, float ring, constant Uniforms &U, constant ExpressionLight &X) {
     float t = U.camPos.w;
@@ -648,6 +784,14 @@ float3 expressionLight(float3 L, BellOut in, float canal, float ring, constant U
     float lines = canal * 1.4 + ring + 0.04;
     float3 warmC = float3(1.0, 0.7, 0.4);
     float3 E = float3(0.0);
+    if (X.h.x > 0.001) {
+        // On a chart facing the camera, so the dream shows inside the bell as you look at it.
+        float3x3 rot = float3x3(U.bellModel[0].xyz, U.bellModel[1].xyz, U.bellModel[2].xyz);
+        float3 cam = transpose(rot) * (U.camPos.xyz - U.bellModel[3].xyz);
+        float du = (fract((th - atan2(cam.z, cam.x)) / TAU + 0.5) - 0.5) * TAU;
+        float2 q = float2(du / 1.4, (0.55 - s) * 1.3);
+        E += dreamLight(L, q, s, (0.75 + 0.25 * (1.0 - s)) * smoothstep(1.5, 0.9, abs(q.x)), U, X);
+    }
     // Greeting: three rings running from the apex to the margin.
     if (X.a.x > 0.001) {
         float g = 0.0;
@@ -970,8 +1114,8 @@ float3 cellAt(int i, int level) {
 // A glassy cell, lit from within: the clear body refracts the water behind; inside it, cells
 // divide 1, 2, 4, 8 as it ripens, each a soft luminous sphere with a brighter nucleus.
 fragment float4 planulaFragment(PlanulaOut in [[stage_in]], constant Uniforms &U [[buffer(0)]],
-                                texture2d<float> scene [[texture(0)]], constant RoomUniforms &RM [[buffer(2)]],
-                                depth2d<float> roomZ [[texture(1)]]) {
+                                constant ExpressionLight &X [[buffer(1)]], texture2d<float> scene [[texture(0)]],
+                                constant RoomUniforms &RM [[buffer(2)]], depth2d<float> roomZ [[texture(1)]]) {
     if (hiddenByRoom(in.position, U, RM, roomZ)) { discard_fragment(); }
     constexpr sampler lin(filter::linear, address::clamp_to_edge);
     float3 N = normalize(in.normal);
@@ -1016,6 +1160,11 @@ fragment float4 planulaFragment(PlanulaOut in [[stage_in]], constant Uniforms &U
     c += float3(0.8, 0.9, 1.0) * pow(1.0 - nv, 4.0) * 0.12;
     c += float3(0.25, 1.0, 0.78) * U.mood2.w * U.mood2.w * 0.6 * (fill + 0.2);
     c += float3(1.0, 0.65, 0.35) * U.touch2.y * (fill * 0.3 + 0.05);
+    // A dream, seen through the cell (DreamLight.swift).
+    if (X.h.x > 0.001) {
+        float du = (fract((atan2(in.local.z, in.local.x) - atan2(in.camLocal.z, in.camLocal.x)) / TAU + 0.5) - 0.5) * TAU;
+        c += dreamLight(c, float2(du / 1.4, in.local.y), 0.5 - 0.5 * in.local.y, 0.9, U, X);
+    }
     float alpha = U.mood4.z;
     return float4(c * alpha, alpha);
 }
