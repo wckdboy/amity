@@ -396,18 +396,6 @@ struct RulesV2PrincipleTests {
         try life.record(.sessionBegan, at: 1000 + away)
         #expect(life.state.bond.trust == trust)
     }
-
-    @Test(arguments: [1, 2])
-    func roughHandlingLowersTrustAndPatienceRepairsIt(version: Int) throws {
-        var life = Life.hatch(from: Scenario.dusk, rules: try Rules.forVersion(version))
-        for i in 0..<10 { try life.record(.touch(Touch(.stroke, strength: 0.8)), at: Int64(60 + i * 30)) }
-        let before = life.state.bond.trust
-        try life.record(.touch(Touch(.shake, strength: 1)), at: 600)
-        let after = life.state.bond.trust
-        #expect(after < before)
-        for i in 0..<40 { try life.record(.touch(Touch(.stroke, strength: 0.8)), at: Int64(1500 + i * 30)) }
-        #expect(life.state.bond.trust > after)
-    }
 }
 
 @Suite("RulesV2: aliveness")

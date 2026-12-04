@@ -11,22 +11,25 @@ struct AlivenessTests {
         #expect(Aliveness.repetition(of: loop) == 0.5)
     }
 
-    @Test func observingNeverChangesTheLife() throws {
-        let life = try Scenario.live(end: 3 * Scenario.day)
+    @Test(arguments: [1, 2]) func observingNeverChangesTheLife(version: Int) throws {
+        let rules = try Rules.forVersion(version)
+        let life = try Scenario.live(end: 3 * Scenario.day, rules: rules)
         let before = life.fingerprint
         _ = Aliveness.observe(life, for: Scenario.hour)
         #expect(life.fingerprint == before)
     }
 
-    @Test func divergenceIsZeroForTheSameStateAndGrowsApart() throws {
-        let a = try Scenario.live(Scenario.dusk)
-        let b = try Scenario.live(Scenario.quietRoom)
+    @Test(arguments: [1, 2]) func divergenceIsZeroForTheSameStateAndGrowsApart(version: Int) throws {
+        let rules = try Rules.forVersion(version)
+        let a = try Scenario.live(Scenario.dusk, rules: rules)
+        let b = try Scenario.live(Scenario.quietRoom, rules: rules)
         #expect(Aliveness.divergence(a.state, a.state) == 0)
         #expect(Aliveness.divergence(a.state, b.state) > 0.01)
     }
 
-    @Test func aDayAloneIsVariedSmoothAndLeavesSomeTraces() throws {
-        var life = Life.hatch(from: Scenario.dusk)
+    @Test(arguments: [1, 2]) func aDayAloneIsVariedSmoothAndLeavesSomeTraces(version: Int) throws {
+        let rules = try Rules.forVersion(version)
+        var life = Life.hatch(from: Scenario.dusk, rules: rules)
         try life.record(.sessionEnded, at: 60)
         let report = Aliveness.observe(life, for: Scenario.day)
         #expect(report.distinctActivities >= 5, "\(report)")
@@ -40,13 +43,14 @@ struct AlivenessTests {
         #expect(traces >= 2 && traces <= 20, "\(report)")
     }
 
-    @Test func similarOriginsDriftApartUnderTheSameEvents() throws {
+    @Test(arguments: [1, 2]) func similarOriginsDriftApartUnderTheSameEvents(version: Int) throws {
+        let rules = try Rules.forVersion(version)
         var nudged = Scenario.dusk
         nudged.palette[0].hue += 0.01
         let atBirth = Aliveness.divergence(
-            Life.hatch(from: Scenario.dusk).state, Life.hatch(from: nudged).state)
-        let a = try Scenario.live(Scenario.dusk)
-        let b = try Scenario.live(nudged)
+            Life.hatch(from: Scenario.dusk, rules: rules).state, Life.hatch(from: nudged, rules: rules).state)
+        let a = try Scenario.live(Scenario.dusk, rules: rules)
+        let b = try Scenario.live(nudged, rules: rules)
         #expect(Aliveness.divergence(a.state, b.state) > atBirth, "near-twins did not drift apart")
     }
 }
