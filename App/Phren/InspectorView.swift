@@ -6,6 +6,7 @@ struct InspectorView: View {
     @Environment(Store.self) private var store
     @Environment(SensorHub.self) private var senses
     @State private var replay: String?
+    @State private var confirmingMigration = false
     @State private var forecast: Aliveness.Report?
     @State private var forecasting = false
 
@@ -82,8 +83,40 @@ struct InspectorView: View {
                         }
                         .disabled(forecasting)
                     }
+                    if let growth = life.state.growth {
+                        Section("Growing up") {
+                            row("Phase", "\(growth.phase)")
+                            row("Maturity", String(format: "%.2f", growth.maturity))
+                            bar("energy", growth.energy)
+                        }
+                    }
+                    if let world = life.state.world {
+                        Section("Its world") {
+                            bar("light", world.light)
+                            bar("water clarity", world.water.clarity)
+                            bar("nutrients", world.water.nutrients)
+                            bar("season", world.season)
+                            if world.winter > 0.01 { bar("winter", world.winter) }
+                            row("Flora", String(format: "%.2f", world.patches.reduce(0) { $0 + $1.biomass }))
+                        }
+                    }
                     Section("Identity") {
-                        row("Rules", "v\(life.ruleVersion)")
+                        row(
+                            "Rules",
+                            life.effectiveRuleVersion == life.ruleVersion
+                                ? "v\(life.ruleVersion)"
+                                : "v\(life.effectiveRuleVersion) (born under v\(life.ruleVersion))")
+                        if life.effectiveRuleVersion < Rules.current {
+                            Button("Move to rules v\(Rules.current): senses, growth, its world") {
+                                confirmingMigration = true
+                            }
+                            .confirmationDialog(
+                                "This changes its nature from now on, and the change is kept in its history. It can't be undone.",
+                                isPresented: $confirmingMigration, titleVisibility: .visible
+                            ) {
+                                Button("Move to v\(Rules.current)") { store.migrate(toRules: Rules.current) }
+                            }
+                        }
                         row("Genome derivation", "v\(life.derivationVersion)")
                         row("Events", "\(life.log.count)")
                         row("Fingerprint", Fingerprint.hex(life.fingerprint))
