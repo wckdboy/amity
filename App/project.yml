@@ -34,6 +34,8 @@ targets:
         UILaunchScreen:
           UIColorName: ""
         UIStatusBarHidden: true
+        # ProMotion: without this, iPhone apps are capped at 60 Hz.
+        CADisableMinimumFrameDurationOnPhone: true
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         NSCameraUsageDescription: Phren hatches from one moment you show it, and afterwards glances out to see the light and whether you are there. It keeps only what it noticed, never the picture.
         NSMicrophoneUsageDescription: Phren listens for what kind of sound is around it, like rain, music or voices. It keeps the kind and how loud, never the sound.
