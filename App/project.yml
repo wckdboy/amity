@@ -1,7 +1,7 @@
 # XcodeGen source of truth for the app. `xcodegen generate` writes Phren.xcodeproj (not committed).
 name: Phren
 options:
-  bundleIdPrefix: cc.wckd.amity
+  bundleIdPrefix: sh.amity
   deploymentTarget:
     iOS: "26.0"
   createIntermediateGroups: true
@@ -33,7 +33,7 @@ targets:
         ITSAppUsesNonExemptEncryption: false
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: cc.wckd.amity.phren
+        PRODUCT_BUNDLE_IDENTIFIER: sh.amity.phren
         TARGETED_DEVICE_FAMILY: "1"
         CODE_SIGN_STYLE: Automatic
         DEVELOPMENT_TEAM: XKA8CGC2AB
