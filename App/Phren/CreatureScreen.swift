@@ -16,6 +16,9 @@ struct CreatureScreen: View {
                     Canvas { ctx, size in
                         World.draw(in: &ctx, size: size, life: life, body: bodyModel)
                     }
+                    .layerEffect(
+                        World.creature(size: geo.size, life: life, body: bodyModel),
+                        maxSampleOffset: CGSize(width: 48, height: 48))
                 }
                 .ignoresSafeArea()
                 .contentShape(Rectangle())
