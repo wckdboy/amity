@@ -47,6 +47,9 @@ final class PowerSource: SenseSource {
         case .unknown: return
         @unknown default: return
         }
+        // Live, for the body: plugged in, it basks.
+        let charging = device.batteryState == .charging || device.batteryState == .full
+        hub?.updateLive { $0.charging = charging }
         hub?.receive(Sense(.power, kind, level: level))
     }
 }

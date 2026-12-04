@@ -52,11 +52,15 @@ final class MotionSource: SenseSource {
     /// The latest confident activity, already in Phren's vocabulary, or nil for stationary/unknown.
     private var moving: String?
     private var activityKnown = false
+    private var rock = 0.0
+    private var lastJolt = Date.distantPast
+    private var steps = StepCadence()
 
     func start(_ channels: Set<Sense.Channel>, hub: SensorHub) async {
         self.hub = hub
         wanted = channels
         reader = HandlingReader(rate: Self.rate)
+        steps = StepCadence()
         let deviceMotion = motion.isDeviceMotionAvailable
         let activityAllowed = channels.contains(.motion) ? await MotionPermission.request() : false
         guard self.hub != nil else { return }  // Stopped while asking.
@@ -120,8 +124,24 @@ final class MotionSource: SenseSource {
         guard let hub else { return }
         let magnitude = (a * a).sum().squareRoot()
         hub.updateMotion(gravity: g, userAcceleration: magnitude)
-        if let (kind, level) = reader.add(gravity: g, user: a), wanted.contains(.handling) {
+        let gesture = reader.add(gravity: g, user: a)
+        if let (kind, level) = gesture, wanted.contains(.handling) {
             hub.receive(Sense(.handling, kind, level: level))
+        }
+        // Live, for the body: how it is held right now. Rocking soothes it for a while after.
+        let now = Date()
+        if gesture?.0 == "rocked" { rock = max(rock, 0.5 + 0.5 * (gesture?.1 ?? 0)) }
+        rock = max(rock - 1 / (Self.rate * 8), 0)
+        let jolted = magnitude > 1.6 && now.timeIntervalSince(lastJolt) > 1.2
+        if jolted { lastJolt = now }
+        let step = steps.add(gravity: g, user: a, at: now)
+        let (rocking, faceDown) = (rock, reader.isFaceDown)
+        hub.updateLive { live in
+            live.faceDown = faceDown
+            live.rocking = rocking
+            if gesture?.0 == "lifted" { live.lifted.fire(gesture?.1 ?? 0.5) }
+            if jolted { live.jolt.fire(min((magnitude - 1.2) / 1.5, 1)) }
+            if let step { live.steps = step } else if !steps.walking { live.steps = nil }
         }
     }
 
@@ -167,6 +187,9 @@ struct HandlingReader {
     private var clock = 0.0
 
     init(rate: Double) { self.rate = rate }
+
+    /// Lying screen down.
+    var isFaceDown: Bool { faceDown }
 
     /// Flat on its back or face, and barely moving for the last few seconds.
     var lyingStill: Bool {
@@ -284,5 +307,51 @@ struct HandlingReader {
     private func normalized(_ v: SIMD3<Double>) -> SIMD3<Double> {
         let length = (v * v).sum().squareRoot()
         return length > 1e-6 ? v / length : SIMD3(0, 0, -1)
+    }
+}
+
+/// Footsteps from the phone's own acceleration along gravity: each step is a peak of vertical
+/// push. Steady peaks 0.33 to 1 s apart are walking; their pace and timing become a `Rhythm` the
+/// body sways to. Pure arithmetic; keeps a handful of step times.
+struct StepCadence {
+    private var smoothed = 0.0
+    private var previous = 0.0
+    private var rising = false
+    private var times: [Date] = []
+    private var lastPeak = Date.distantPast
+
+    /// Walking now: a step within the last 1.5 seconds and a steady pace.
+    private(set) var walking = false
+
+    /// Adds a sample; returns the step rhythm when a step lands.
+    mutating func add(gravity g: SIMD3<Double>, user a: SIMD3<Double>, at now: Date) -> Rhythm? {
+        let gl = (g * g).sum().squareRoot()
+        let vertical = gl > 0.1 ? -(a * g).sum() / gl : 0
+        smoothed += (vertical - smoothed) * 0.35
+        defer { previous = smoothed }
+        if now.timeIntervalSince(lastPeak) > 1.5 {
+            walking = false
+            times.removeAll()
+        }
+        // A peak: was rising, now falling, high enough.
+        let wasRising = rising
+        rising = smoothed > previous
+        guard wasRising && !rising && previous > 0.09 else { return nil }
+        let gap = now.timeIntervalSince(lastPeak)
+        guard gap > 0.3 else { return nil }
+        lastPeak = now
+        times.append(now)
+        if times.count > 8 { times.removeFirst() }
+        guard times.count >= 4 else { return nil }
+        let gaps = zip(times.dropFirst(), times).map { $0.timeIntervalSince($1) }
+        let mean = gaps.reduce(0, +) / Double(gaps.count)
+        guard mean > 0.33 && mean < 1.0 else {
+            walking = false
+            return nil
+        }
+        let spread = (gaps.map { ($0 - mean) * ($0 - mean) }.reduce(0, +) / Double(gaps.count)).squareRoot()
+        let confidence = max(1 - spread / (mean * 0.25), 0)
+        walking = confidence > 0.3
+        return walking ? Rhythm(bpm: 60 / mean, anchor: now, confidence: confidence) : nil
     }
 }

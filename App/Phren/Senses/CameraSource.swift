@@ -6,13 +6,18 @@ import Vision
 
 /// Light (`light`) and a face in front of the screen (`presence`), from the front camera.
 ///
-/// A small, slow stream: the lowest preset at about eight frames a second. Each frame is reduced
-/// to a brightness and whether a face looks at the screen, then dropped. No frame is kept, copied
-/// or stored.
+/// Where the phone has a TrueDepth camera (and face tracking is on), ARKit face tracking sees the
+/// face: presence, and live for the body only, where the person looks, a smile, surprise and
+/// blinks (`FaceTracker`). Otherwise a small, slow stream: the lowest preset at about eight frames
+/// a second, with Vision for a face. Either way each frame is reduced to a few numbers and
+/// dropped. No frame is kept, copied or stored.
 @MainActor
 final class CameraSource: SenseSource {
     let channels: [Sense.Channel] = [.light, .presence]
     private var eye: Eye?
+    private var tracker: FaceTracker?
+    /// Glances per eighth of a second: 1 from the plain camera, 2 from the face tracker.
+    private var pace = 1
     private weak var hub: SensorHub?
     private var wanted: Set<Sense.Channel> = []
     private var brightness: Double?
@@ -31,6 +36,15 @@ final class CameraSource: SenseSource {
             if !allowed { return report(.notAllowed) }
         default: return report(.notAllowed)
         }
+        if channels.contains(.presence) && hub.faceTracking && FaceTracker.supported {
+            let tracker = FaceTracker(sight: { [weak self] glance in
+                Task { @MainActor in self?.saw(glance) }
+            })
+            tracker.run()
+            self.tracker = tracker
+            pace = 2
+            return report(.on)
+        }
         guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front) else {
             return report(.unavailable)
         }
@@ -48,6 +62,9 @@ final class CameraSource: SenseSource {
     func stop() {
         eye?.halt()
         eye = nil
+        tracker?.halt()
+        tracker = nil
+        pace = 1
         hub = nil
         brightness = nil
         faceFrames = 0
@@ -63,7 +80,7 @@ final class CameraSource: SenseSource {
         guard let hub else { return }
         if wanted.contains(.light) {
             // Smooth over a second or so: auto-exposure and a passing hand shouldn't flicker.
-            let b = brightness.map { $0 + (glance.brightness - $0) * 0.15 } ?? glance.brightness
+            let b = brightness.map { $0 + (glance.brightness - $0) * 0.15 / Double(pace) } ?? glance.brightness
             brightness = b
             hub.receive(Sense(.light, Self.lightKind(b), level: b))
         }
@@ -78,10 +95,17 @@ final class CameraSource: SenseSource {
                 attention *= 0.8
             }
             // About a second of agreement before a face arrives or leaves.
-            if faceFrames == 6 || (faceFrames > 6 && faceFrames % 8 == 0) {
+            // Live, for the body: the face's expression, while there is one.
+            hub.updateLive { a in
+                a.gaze = glance.face ? glance.gaze : nil
+                a.smile = glance.face ? glance.smile : 0
+                a.surprise = glance.face ? glance.surprise : 0
+                a.blink = glance.face ? glance.blink : 0
+            }
+            if faceFrames == 6 * pace || (faceFrames > 6 * pace && faceFrames % (8 * pace) == 0) {
                 hub.updateFace(true)
                 hub.receive(Sense(.presence, "face", level: attention))
-            } else if awayFrames == 10 {
+            } else if awayFrames == 10 * pace {
                 hub.updateFace(false)
                 hub.receive(Sense(.presence, "away", level: 0))
             }
@@ -107,6 +131,12 @@ struct Glance: Sendable {
     var face: Bool
     /// How squarely and closely a face looks at the screen, in [0, 1].
     var attention: Double
+    /// TrueDepth only: where on the screen the person looks (x right, y up, -1...1), and their
+    /// smile, surprise and blink, 0...1.
+    var gaze: SIMD2<Double>?
+    var smile = 0.0
+    var surprise = 0.0
+    var blink = 0.0
 }
 
 /// Owns the capture session on its own queue. Frames arrive there, are measured, and are gone.
@@ -172,7 +202,9 @@ private final class Eye: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
         if lastLook.isValid, CMTimeGetSeconds(CMTimeSubtract(when, lastLook)) < 0.11 { return }
         lastLook = when
         guard let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let brightness = Self.brightness(pixels, sampleBuffer)
+        let exif = CMGetAttachment(sampleBuffer, key: kCGImagePropertyExifDictionary, attachmentModeOut: nil)
+            as? [String: Any]
+        let brightness = Exposure.brightness(pixels, exif: exif)
         var face = false
         var attention = 0.0
         if seeFaces {
@@ -190,18 +222,21 @@ private final class Eye: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
     }
 
     private func area(_ o: VNFaceObservation) -> CGFloat { o.boundingBox.width * o.boundingBox.height }
+}
 
+/// Scene brightness from a camera frame, shared by the plain front camera and the TrueDepth face
+/// sense. Reads a sparse grid of luma and the frame's exposure metadata; keeps nothing.
+enum Exposure {
     /// Scene brightness from the frame's mean luma and the exposure that produced it.
     ///
     /// Auto-exposure pulls every frame towards mid-grey, so luma alone can't tell a dim room from
     /// noon. The exposure time, gain and aperture from the frame's metadata undo that: together
     /// they give an exposure value (EV at ISO 100), mapped from about 0 (night indoors) to 16
     /// (sunlight). Without metadata it falls back to luma alone.
-    private static func brightness(_ pixels: CVPixelBuffer, _ sample: CMSampleBuffer) -> Double {
+    static func brightness(_ pixels: CVPixelBuffer, exif: [String: Any]?) -> Double {
         let luma = meanLuma(pixels)
         guard
-            let exif = CMGetAttachment(sample, key: kCGImagePropertyExifDictionary, attachmentModeOut: nil)
-                as? [String: Any],
+            let exif,
             let time = (exif[kCGImagePropertyExifExposureTime as String] as? NSNumber)?.doubleValue,
             let fNumber = (exif[kCGImagePropertyExifFNumber as String] as? NSNumber)?.doubleValue,
             let iso = (exif[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.doubleValue,
