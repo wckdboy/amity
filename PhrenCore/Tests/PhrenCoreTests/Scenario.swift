@@ -91,6 +91,7 @@ enum Scenario {
     }
 
     /// The RulesV1 scripted life up to day 3, then migrated to RulesV2 and living on with senses.
+    /// Like the app, it only sends senses once the creature's rules perceive them.
     static func liveMigrated(end: Int64 = 9 * day) throws -> Life {
         var life = Life.hatch(from: dusk, rules: RulesV1.self)
         let first = life.state.memories[0].id
@@ -99,10 +100,16 @@ enum Scenario {
             if tick >= migrationTick && life.effectiveRuleVersion == 1 {
                 try life.migrate(toRules: 2, at: migrationTick)
             }
+            if case .sensed = event, life.effectiveRuleVersion < 2 { continue }
             try life.record(event, at: tick)
         }
         life.advance(to: end)
         return life
+    }
+
+    /// Hatches under rule version `version` (tests parameterized over versions).
+    static func hatch(_ moment: Moment = dusk, version: Int) throws -> Life {
+        Life.hatch(from: moment, rules: try Rules.forVersion(version))
     }
 
     /// The scripted life, recorded live and advanced to `end`. Lives under RulesV1 unless told

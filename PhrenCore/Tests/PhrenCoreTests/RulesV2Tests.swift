@@ -80,12 +80,20 @@ struct RulesV2MigrationTests {
 
 @Suite("RulesV2: senses")
 struct RulesV2SenseTests {
-    @Test func rulesV1IgnoresSenses() throws {
+    /// RulesV1 predates senses: recording one is refused and leaves the life exactly as it was,
+    /// whether awake, asleep or hibernating (see also `RecordValidationTests`).
+    @Test func rulesV1RefusesSensesAndStaysUnchanged() throws {
         var plain = Life.hatch(from: Scenario.dusk, rules: RulesV1.self)
         var sensing = plain
         for (tick, event) in Scenario.sensedScript(firstMemoryID: 1) {
             if case .sensed = event {
-                try sensing.record(event, at: tick)
+                let log = sensing.log
+                let state = sensing.state
+                #expect(throws: LifeError.sensesNotSupported(ruleVersion: 1)) {
+                    try sensing.record(event, at: tick)
+                }
+                #expect(sensing.log == log)
+                #expect(sensing.state == state)
             } else {
                 try plain.record(event, at: tick)
                 try sensing.record(event, at: tick)
@@ -93,9 +101,72 @@ struct RulesV2SenseTests {
         }
         plain.advance(to: 9 * Scenario.day)
         sensing.advance(to: 9 * Scenario.day)
-        #expect(sensing.log.count > plain.log.count)
+        #expect(sensing.log == plain.log)
         #expect(sensing.state == plain.state)
         #expect(sensing.state.mind == nil)
+    }
+
+    @Test func malformedSensesAreRefusedBeforeAnythingHappens() throws {
+        var life = Life.hatch(from: Scenario.dusk, rules: RulesV2.self)
+        try life.record(.sessionEnded, at: 60)
+        life.advance(to: 5 * Scenario.day + 1799)
+        let before = life
+        var nan = Sense(.sound, "music", level: 0.5)
+        nan.level = .nan
+        let bad = [
+            nan, Sense(.sound, "Music"), Sense(.sound, ""), Sense(.sound, "caf\u{E9}"),
+            Sense(.sound, "e\u{301}"), Sense(.sound, String(repeating: "a", count: 33)),
+        ]
+        for sense in bad {
+            // (A NaN level never equals itself, so match the error's case rather than its value.)
+            let error = #expect(throws: LifeError.self) { try life.record(.sensed(sense), at: life.state.tick) }
+            guard case .invalidSense = error else {
+                Issue.record("expected invalidSense, got \(String(describing: error))")
+                continue
+            }
+            #expect(life.log == before.log)
+            #expect(life.state == before.state)
+        }
+    }
+
+    @Test func nonFiniteLevelsNeverReachState() throws {
+        #expect(Sense(.sound, "music", level: .nan).level == 0)
+        #expect(Sense(.sound, "music", level: .infinity).level == 1)
+        #expect(Sense(.sound, "music", level: 0.123).level == 0.12)
+        // Decoding clamps and quantizes too.
+        let json = #"{"channel":"sound","kind":"music","level":7.5}"#
+        let decoded = try JSONDecoder().decode(Sense.self, from: Data(json.utf8))
+        #expect(decoded.level == 1)
+        // Even if a malformed sense reached the rules directly, state stays finite and saveable.
+        var life = Life.hatch(from: Scenario.dusk, rules: RulesV2.self)
+        var nan = Sense(.sound, "music", level: 0.5)
+        nan.level = .nan
+        var state = life.state
+        RulesV2.apply(.sensed(nan), to: &state, genome: life.genome)
+        #expect(state.pressures.arousal.isFinite && state.wants.play.isFinite)
+        life.advance(to: 100)
+        _ = try CreatureFile(life).encoded()
+    }
+
+    @Test func theAppsExtraSoundKindsAreHeard() throws {
+        for kind in ["crying", "wind", "water", "bird", "cat", "noise"] {
+            var life = Life.hatch(from: Scenario.dusk, rules: RulesV2.self)
+            let before = life.state.pressures
+            try life.record(.sensed(Sense(.sound, kind, level: 0.3)), at: 0)
+            #expect(life.state.pressures != before, "\(kind)")
+        }
+    }
+
+    @Test func aSnapshotWithAMisshapenMindIsIgnored() throws {
+        var life = Life.hatch(from: Scenario.dusk, rules: RulesV2.self)
+        try life.record(.sessionEnded, at: 60)
+        var bad = life.snapshot()
+        bad.state.mind?.arrivals = [1, 2]
+        try life.record(.sessionBegan, at: 4000)
+        let rebuilt = try Life(
+            genome: life.genome, moment: life.moment, derivationVersion: life.derivationVersion,
+            ruleVersion: life.ruleVersion, log: life.log, snapshot: bad)
+        #expect(rebuilt.state == life.state)
     }
 
     @Test func sensingLifeReplaysExactly() throws {

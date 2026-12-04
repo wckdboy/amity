@@ -6,6 +6,10 @@ public enum LifeError: Error, Equatable, Sendable {
     case unsupportedFormatVersion(Int)
     /// A migration that doesn't move forward to a known rule version. It was not recorded.
     case invalidMigration(from: Int, to: Int)
+    /// A sense recorded for a creature whose rules predate senses (version 1). It was not recorded.
+    case sensesNotSupported(ruleVersion: Int)
+    /// A sense with an invalid kind or level (see `Sense.isValid`). It was not recorded.
+    case invalidSense(Sense)
 }
 
 /// A state at a known point in the log, so loading doesn't replay a whole life.
@@ -115,22 +119,40 @@ public struct Life: Sendable {
     /// Records something that happened at `tick` (clamped so the log never goes backwards),
     /// letting time pass up to it first.
     ///
-    /// A `.migrated` event is checked first: one that doesn't move forward to a known rule version
-    /// throws `invalidMigration` or `unknownRuleVersion` and is not recorded. Time up to `tick`
-    /// still passes under the old rules; the new ones take over at the event.
+    /// A refused event changes nothing at all: not the log, not the state, and not how time was
+    /// stepped (an event lands exactly on its tick, which splits a hibernation hour). So:
+    /// - `.migrated` that doesn't move forward to a known version throws `invalidMigration` or
+    ///   `unknownRuleVersion`. Otherwise time up to `tick` passes under the old rules and the new
+    ///   ones take over at the event.
+    /// - `.sensed` throws `sensesNotSupported` while the creature lives under RulesV1, and
+    ///   `invalidSense` for a malformed sense.
+    /// - `.imagined` referencing memories that don't exist at `tick` throws
+    ///   `thoughtReferencesMissingMemories`.
     @discardableResult
     public mutating func record(_ event: Event, at tick: Int64) throws -> LoggedEvent {
-        if case .migrated(let target) = event {
+        switch event {
+        case .migrated(let target):
             try Self.checkMigration(from: effectiveRuleVersion, to: target)
+        case .sensed(let sense):
+            guard effectiveRuleVersion >= 2 else {
+                throw LifeError.sensesNotSupported(ruleVersion: effectiveRuleVersion)
+            }
+            guard sense.isValid else { throw LifeError.invalidSense(sense) }
+        default:
+            break
         }
         let at = max(tick, state.tick, log.last?.tick ?? 0)
-        Self.advanceExactly(&state, to: at, genome: genome, rules: rules)
+        // Advance a copy: whether a thought's memories still exist is only known at its tick.
+        var next = state
+        Self.advanceExactly(&next, to: at, genome: genome, rules: rules)
         if case .imagined(let thought) = event {
-            let missing = thought.memoryRefs.filter { state.memory(id: $0) == nil }
+            let missing = thought.memoryRefs.filter { next.memory(id: $0) == nil }
             if !missing.isEmpty { throw LifeError.thoughtReferencesMissingMemories(missing) }
         }
+        // Nothing can be refused from here on.
         if case .migrated(let target) = event { effectiveRuleVersion = target }
-        rules.apply(event, to: &state, genome: genome)
+        rules.apply(event, to: &next, genome: genome)
+        state = next
         let logged = LoggedEvent(tick: at, event: event)
         log.append(logged)
         return logged
@@ -167,7 +189,8 @@ public struct Life: Sendable {
         guard n >= 0, n <= log.count, s.tick >= 0,
             s.habits.count == Activity.allCases.count,
             // Rule versions from 2 on keep a mind; version 1 never has one.
-            (s.mind != nil) == (versions[n] >= 2)
+            (s.mind != nil) == (versions[n] >= 2),
+            s.mind?.isWellFormed ?? true
         else { return false }
         if n > 0 && s.tick < log[n - 1].tick { return false }
         if n < log.count && s.tick > log[n].tick { return false }

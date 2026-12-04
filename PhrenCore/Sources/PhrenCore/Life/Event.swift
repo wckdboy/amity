@@ -51,7 +51,8 @@ public struct Sense: Codable, Equatable, Sendable {
         /// Being handled: `lifted`, `tilted`, `turned`, `rocked`, `dropped`. Level: how much.
         case handling
         /// The sound around it, from on-device sound classification: a class label such as
-        /// `quiet`, `speech`, `laughter`, `music`, `rain`, `dog`, `traffic`, `crowd`. Level: loudness.
+        /// `quiet`, `speech`, `laughter`, `crying`, `music`, `rain`, `water`, `wind`, `dog`, `cat`,
+        /// `bird`, `traffic`, `crowd`, `noise`. Level: loudness.
         case sound
         /// Ambient light: `dark`, `dim`, `room`, `bright`, `sun`. Level: brightness.
         case light
@@ -72,7 +73,8 @@ public struct Sense: Codable, Equatable, Sendable {
     }
 
     public var channel: Channel
-    /// A short stable label from the channel's vocabulary.
+    /// A short stable label from the channel's vocabulary: 1 to 32 bytes of lowercase ASCII
+    /// letters, digits, `_` or `-` (see `isValidKind`). `Life.record` refuses anything else.
     public var kind: String
     /// In [0, 1], quantized to hundredths.
     public var level: Double
@@ -80,7 +82,36 @@ public struct Sense: Codable, Equatable, Sendable {
     public init(_ channel: Channel, _ kind: String, level: Double = 1) {
         self.channel = channel
         self.kind = kind
-        self.level = (PortableMath.clamp(level) * 100).rounded() / 100
+        self.level = Self.quantize(level)
+    }
+
+    /// Decoding clamps and quantizes too, so a hand-edited or corrupt file can't bring in a level
+    /// outside [0, 1] or a NaN.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        channel = try c.decode(Channel.self, forKey: .channel)
+        kind = try c.decode(String.self, forKey: .kind)
+        level = Self.quantize(try c.decode(Double.self, forKey: .level))
+    }
+
+    /// Clamped to [0, 1] and rounded to hundredths. NaN becomes 0.
+    public static func quantize(_ level: Double) -> Double {
+        level.isNaN ? 0 : (PortableMath.clamp(level) * 100).rounded() / 100
+    }
+
+    /// Kinds are plain ASCII labels, compared byte for byte: no Unicode normalization can make two
+    /// different labels equal on one platform and not on another.
+    public static func isValidKind(_ kind: String) -> Bool {
+        let bytes = kind.utf8
+        guard (1...32).contains(bytes.count) else { return false }
+        return bytes.allSatisfy { b in
+            (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39) || b == 0x5F || b == 0x2D
+        }
+    }
+
+    /// Whether this is a well-formed signal: a valid kind and a quantized level in [0, 1].
+    public var isValid: Bool {
+        Self.isValidKind(kind) && level.isFinite && level == Self.quantize(level)
     }
 }
 

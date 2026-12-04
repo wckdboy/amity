@@ -531,7 +531,7 @@ public enum RulesV2: LifeRules {
             let waiting = wasPresent ? 0 : anticipation(s)
             s.userPresent = true
             s.hibernating = false
-            if !wasPresent {
+            if !wasPresent, s.mind!.arrivals.count == 24 {
                 // When you came: older arrivals count for less and less.
                 let hour = Int(s.localSecondOfDay / 3600)
                 for i in s.mind!.arrivals.indices { s.mind!.arrivals[i] *= 0.95 }
@@ -672,10 +672,12 @@ public enum RulesV2: LifeRules {
     /// Takes in one sensed signal. Never touches trust, familiarity with you or roughness: a sense
     /// is not treatment, so even a fall can scare it but not make it trust you less.
     private static func perceive(_ sense: Sense, in s: inout CreatureState, genome: Genome) {
+        // `Life.record` refuses malformed senses; a hand-edited log could still hold one.
+        guard Sense.isValidKind(sense.kind) else { return }
         let t = genome.temperament
         let ch = sense.channel
         let kind = sense.kind
-        let lv = sense.level
+        let lv = Sense.quantize(sense.level)
         let previous = s.mind!.current(ch)
         let i = perceptIndex(ch, kind, in: &s)
         let familiarity = s.mind!.percepts[i].familiarity
@@ -770,8 +772,23 @@ public enum RulesV2: LifeRules {
                 w.play += 0.15 * g * t.playfulness
                 p.valence += 0.02 * g
                 reconsider = t.playfulness > 0.5
+            case "crying":
+                // Someone in distress: unsettling, and if it trusts you, it draws nearer.
+                p.arousal += 0.04 * g
+                p.unease += 0.04 * g * (1 - t.boldness)
+                w.closeness += 0.1 * g * t.sociability * trust
             case "rain":
                 rain(&p, &w, g: 0.5 * g, t)
+            case "water":
+                rain(&p, &w, g: 0.4 * g, t)
+            case "wind":
+                p.arousal += 0.03 * g
+                p.curiosity += 0.03 * g
+            case "bird", "cat":
+                // Another creature: fascinating if curious and bold, a little alarming if not.
+                p.curiosity += 0.08 * g * t.curiosity
+                w.novelty += 0.05 * g
+                p.unease += 0.03 * g * (1 - t.boldness)
             default:
                 p.curiosity += 0.05 * g * t.curiosity
                 p.arousal += 0.04 * g * lv

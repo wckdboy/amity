@@ -69,6 +69,18 @@ public struct Mind: Codable, Equatable, Sendable {
         boredom = 0
     }
 
+    /// Whether every table has the shape the rules rely on. A snapshot whose mind isn't is ignored
+    /// and the life rebuilt from its log.
+    public var isWellFormed: Bool {
+        arrivals.count == 24 && arrivals.allSatisfy { $0.isFinite && $0 >= 0 }
+            && percepts.count <= RulesV2.perceptCapacity
+            && percepts.allSatisfy { $0.familiarity.isFinite && $0.liking.isFinite }
+            && current.count <= Sense.Channel.allCases.count
+            && noticed.count <= RulesV2.noticedCapacity
+            && recent.count <= RulesV2.recentCapacity
+            && boredom.isFinite && lastTreatmentTone.isFinite
+    }
+
     public func current(_ channel: Sense.Channel) -> Current? {
         current.first { $0.channel == channel }
     }
