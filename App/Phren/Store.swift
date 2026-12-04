@@ -125,6 +125,13 @@ final class Store {
         enqueue(.praise)
     }
 
+    /// Something the phone sensed, already reduced to a derived signal. Only recorded while the
+    /// person is here: senses run only while the app is open.
+    func sense(_ sense: Sense) {
+        guard present else { return }
+        enqueue(.sensed(sense))
+    }
+
     private func enqueue(_ event: Event) {
         guard life != nil else { return }
         pending.append((event, now()))
