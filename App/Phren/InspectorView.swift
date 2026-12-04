@@ -4,6 +4,7 @@ import SwiftUI
 /// For the builder: see its inner life, check the determinism contract, export its file.
 struct InspectorView: View {
     @Environment(Store.self) private var store
+    @Environment(SensorHub.self) private var senses
     @State private var replay: String?
     @State private var forecast: Aliveness.Report?
     @State private var forecasting = false
@@ -53,6 +54,17 @@ struct InspectorView: View {
                             row("\(m.kind)", String(format: "%.2f%@", m.salience, m.pinned ? " pinned" : ""))
                         }
                     }
+                    Section {
+                        ForEach(Sense.Channel.allCases, id: \.self) { channel in
+                            senseRow(channel)
+                        }
+                    } header: {
+                        Text("Senses")
+                    } footer: {
+                        Text(
+                            "Only while Phren is open and in front. Each sense is reduced on this phone "
+                                + "to a word and a level; no sound, picture or location is kept.")
+                    }
                     Section("Aliveness: a day alone, from now") {
                         if let f = forecast {
                             row("Activities", "\(f.distinctActivities) kinds, \(f.episodes) episodes")
@@ -93,7 +105,42 @@ struct InspectorView: View {
                 .navigationBarTitleDisplayMode(.inline)
             }
         }
-        .onAppear { store.save() }
+        .onAppear {
+            store.save()
+            // The front camera rests while you look in here.
+            senses.setCameraPaused(true)
+        }
+        .onDisappear { senses.setCameraPaused(false) }
+    }
+
+    private func senseRow(_ channel: Sense.Channel) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Toggle(
+                channel.rawValue,
+                isOn: Binding(get: { senses.isEnabled(channel) }, set: { senses.setEnabled(channel, $0) }))
+            Text(senseLine(channel))
+                .font(.caption)
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+            if let leaves = SensorHub.leavesDevice(channel) {
+                Text("Leaves this phone: \(leaves).")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        }
+    }
+
+    private func senseLine(_ channel: Sense.Channel) -> String {
+        let heard = senses.last[channel].map { "\($0.kind) \(String(format: "%.2f", $0.level))" } ?? "nothing yet"
+        let state: String = switch senses.status[channel] ?? .off {
+        case .off: "off"
+        case .starting: "starting"
+        case .on: "on"
+        case .unavailable: "not on this phone"
+        case .notAllowed: "not allowed"
+        case .paused: "resting"
+        }
+        return "\(heard) · \(state)"
     }
 
     /// Lives one day alone on a copy. The copy is thrown away; nothing reaches the real creature.
