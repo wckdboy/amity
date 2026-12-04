@@ -101,6 +101,7 @@ targets:
       - path: Phren/Flora.swift
       - path: Phren/Meshes.swift
       - path: Phren/Renderer.swift
+      - path: Phren/RoomSpace.swift
       - path: Phren/Scene.swift
       - path: Phren/Surface.swift
       - path: Phren/World.swift

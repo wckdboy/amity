@@ -10,8 +10,9 @@ import UIKit
 /// environment probes), drawn by the same `Renderer`.
 ///
 /// View only: nothing about the room is stored and nothing here becomes creature state. The body
-/// keeps its own motion in body units; this moves an anchor through the room (following the phone,
-/// coming to a face, keeping clear of walls and furniture, settling on a surface to rest) and maps
+/// keeps its own motion in body units; this moves an anchor through the room (following the phone
+/// at a distance its mood sets, keeping clear of walls and furniture, settling on a surface to
+/// rest; RoomSpace.swift) and maps
 /// body units to metres, so an adult bell is about 15 cm across and a cell a few millimetres.
 @MainActor
 final class RoomSession: NSObject {
@@ -31,14 +32,23 @@ final class RoomSession: NSObject {
     private let session = ARSession()
     private var cache: CVMetalTextureCache?
     private var pour: Float = 0
-    private var anchor = SIMD3<Float>()
-    private var anchorVelocity = SIMD3<Float>()
+    /// The room anchor (where body unit zero is, in metres), moved as a pulse-driven swimmer.
+    private var swimmer = RoomSwimmer()
+    private var anchor: SIMD3<Float> { swimmer.position }
     private var placed = false
     private var lostSince: Double?
     private var leavingSince: Double = 0
     private var curiousUntil: Double = 0
     private var surfaceY: Float?
-    private var lastRaycast: Double = 0
+    private var lastSurfaceQuery: Double = 0
+    private var resting = false
+    private var lastContraction: Float = 0
+    private var lastToPhone: Float?
+    /// The room as solid cells, rebuilt from the scene mesh; empty without LiDAR.
+    private var grid = OccupancyGrid()
+    private var gridBuilding = false
+    private var lastMapRefresh: Double = -10
+    private var mapGeneration = 0
     private var clock: Double = 0
     /// For the test probe: ambient light (lux-like), depth at the centre (m), tracking.
     private(set) var diagnostics = "-"
@@ -67,6 +77,10 @@ final class RoomSession: NSObject {
         placed = false
         lostSince = nil
         surfaceY = nil
+        resting = false
+        lastToPhone = nil
+        grid = OccupancyGrid()
+        mapGeneration += 1
     }
 
     /// It swims back toward the phone, the water refills the screen, and it is home.
@@ -178,53 +192,116 @@ final class RoomSession: NSObject {
         let pa = SIMD3<Float>(a.x, a.y, a.z) / a.w, pb = SIMD3<Float>(b.x, b.y, b.z) / b.w
         let dir = simd_normalize(pb - pa)
         let world = eye + dir * 0.4
-        anchor = world - body.position * metresPerUnit
-        anchorVelocity = .zero
+        swimmer = RoomSwimmer(position: world - body.position * metresPerUnit, velocity: .zero)
+        lastContraction = body.contraction
         placed = true
     }
 
-    /// How it moves through the room: it follows the phone at a comfortable distance, comes to
-    /// a face, keeps clear of real surfaces (LiDAR depth), and settles on a surface to rest,
-    /// drifting up curiously when the phone comes close.
+    /// How it moves through the room (RoomSpace.swift): it keeps a comfortable distance from the
+    /// phone that its trust, curiosity and unease set, swims there with its own pulses, keeps
+    /// clear of real walls and furniture (the scene mesh, or LiDAR depth without one), and when it
+    /// is tired lets itself sink onto the surface below; the phone coming close lifts it off.
     private func steer(body: BodyModel, state: CreatureState, frame: ARFrame, eye: SIMD3<Float>, forward: SIMD3<Float>,
                        dt: Float) {
         let s = metresPerUnit
         let here = worldPosition(body)
+        refreshRoomMap(frame: frame, near: here)
+        let startled = max(body.flinch, Float(body.expression.startled))
+        let mood = RoomMood(state, startled: startled)
         let toPhone = simd_length(here - eye)
-        let activity = state.activity
-        let resting = activity == .sleep || activity == .hide || activity == .build
-        if toPhone < 0.3 { curiousUntil = clock + 6 }
+        if RoomBehaviour.phoneWakes(distance: toPhone, previous: lastToPhone, dt: dt) { curiousUntil = clock + 6 }
+        lastToPhone = toPhone
+        let curious = clock < curiousUntil
+        resting = phase != .leaving && RoomBehaviour.shouldRest(was: resting, mood: mood, woken: curious)
+
+        let size = body.bell.R * s
         var want: SIMD3<Float>
         if phase == .leaving {
             want = eye + forward * 0.18
-        } else if resting && clock > curiousUntil {
-            // Find the surface below and settle on it.
-            if clock - lastRaycast > 0.5 {
-                lastRaycast = clock
-                let query = ARRaycastQuery(origin: here + SIMD3<Float>(0, 0.05, 0), direction: SIMD3<Float>(0, -1, 0),
-                                           allowing: .estimatedPlane, alignment: .horizontal)
-                if let hit = session.raycast(query).first {
-                    surfaceY = hit.worldTransform.columns.3.y
-                }
+        } else if resting {
+            if clock - lastSurfaceQuery > 0.5 {
+                lastSurfaceQuery = clock
+                surfaceY = surface(below: here)
             }
-            let floor = (surfaceY ?? (eye.y - 0.5)) + body.bell.H * s * 1.4
-            want = SIMD3<Float>(here.x, floor, here.z)
+            let clearance = body.bell.H * s * 1.4
+            let hang = max(here.y - 0.05, eye.y - 0.6)
+            want = SIMD3<Float>(here.x, surfaceY.map { $0 + clearance } ?? hang, here.z)
         } else {
-            let distance: Float = (activity == .approach || activity == .watch || clock < curiousUntil) ? 0.26 : 0.45
-            var level = forward
-            level.y *= 0.4
-            level = simd_normalize(level)
-            want = eye + level * distance + SIMD3<Float>(0, -0.04, 0)
+            surfaceY = nil
+            want = RoomBehaviour.followPoint(here: here, eye: eye, forward: forward, mood: mood, curious: curious)
+            // Not into the room's solid things: back along the line toward the phone until clear.
+            if grid.isEmpty {
+                want = clearOfRoom(want, eye: eye, frame: frame)
+            } else {
+                want = grid.clear(want, toward: eye, margin: size + 0.06)
+            }
         }
-        // Keep clear of real things: if the room is nearer than where it wants to be, stop short.
-        want = clearOfRoom(want, eye: eye, frame: frame)
-        // A soft, heavy follow.
-        let wantAnchor = want - body.position * s
-        let k: Float = phase == .leaving ? 4 : 1.6
-        let spring = (wantAnchor - anchor) * k
-        let damping = anchorVelocity * (2 * k.squareRoot())
-        anchorVelocity += (spring - damping) * dt
-        anchor += anchorVelocity * dt
+
+        let stroke = max(body.contraction - lastContraction, 0)
+        lastContraction = body.contraction
+        var step = RoomSwimmer.Step(goal: want - body.position * s, stroke: stroke)
+        step.resting = resting
+        step.hurry = phase == .leaving
+        if phase != .leaving {
+            let reach: Float = resting ? size * 0.6 : 0.18 + size * 1.5
+            step.push = grid.repulsion(at: here, reach: reach)
+        }
+        swimmer.step(step, dt: dt)
+    }
+
+    /// The highest surface below a point to rest on: from the room map, or a raycast without one.
+    private func surface(below p: SIMD3<Float>) -> Float? {
+        if let y = grid.surfaceBelow(p, drop: 2) { return y }
+        let query = ARRaycastQuery(origin: p + SIMD3<Float>(0, 0.05, 0), direction: SIMD3<Float>(0, -1, 0),
+                                   allowing: .estimatedPlane, alignment: .horizontal)
+        return session.raycast(query).first?.worldTransform.columns.3.y
+    }
+
+    /// Rebuilds the room map from the scene mesh about once a second, off the main thread. Only
+    /// the mesh near the creature is copied; the copy and the map live in memory only.
+    private func refreshRoomMap(frame: ARFrame, near p: SIMD3<Float>) {
+        guard !gridBuilding, clock - lastMapRefresh > 1 else { return }
+        lastMapRefresh = clock
+        var pieces: [MeshPiece] = []
+        var budget = 150_000
+        for case let mesh as ARMeshAnchor in frame.anchors {
+            let c = mesh.transform.columns.3
+            guard simd_length(SIMD3<Float>(c.x, c.y, c.z) - p) < 5, let piece = Self.copy(mesh, budget: &budget) else {
+                continue
+            }
+            pieces.append(piece)
+        }
+        guard !pieces.isEmpty else { return }
+        gridBuilding = true
+        let generation = mapGeneration
+        let copied = pieces
+        Task { [weak self] in
+            let built = await Task.detached(priority: .utility) { OccupancyGrid.build(copied) }.value
+            guard let self else { return }
+            self.gridBuilding = false
+            if self.mapGeneration == generation { self.grid = built }
+        }
+    }
+
+    private static func copy(_ mesh: ARMeshAnchor, budget: inout Int) -> MeshPiece? {
+        let vertices = mesh.geometry.vertices, normals = mesh.geometry.normals
+        let count = min(vertices.count, normals.count)
+        guard count > 0, count <= budget, vertices.format == .float3, normals.format == .float3 else { return nil }
+        budget -= count
+        return MeshPiece(transform: mesh.transform, vertices: read(vertices, count: count),
+                         normals: read(normals, count: count))
+    }
+
+    private static func read(_ source: ARGeometrySource, count: Int) -> [SIMD3<Float>] {
+        let base = UnsafeRawPointer(source.buffer.contents()).advanced(by: source.offset)
+        let stride = source.stride
+        return (0..<count).map { i in
+            let p = base.advanced(by: i * stride)
+            let x = p.loadUnaligned(as: Float.self)
+            let y = p.loadUnaligned(fromByteOffset: 4, as: Float.self)
+            let z = p.loadUnaligned(fromByteOffset: 8, as: Float.self)
+            return SIMD3<Float>(x, y, z)
+        }
     }
 
     /// Pulls a point in front of whatever real surface lies along the line from the phone to it.

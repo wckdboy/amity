@@ -145,6 +145,13 @@ fragment RoomOut roomBackgroundFragment(FullscreenOut in [[stage_in]], constant 
         float up = saturate(n.y);
         float sh = exp(-dot(dxz, dxz) / sq(R0 * 1.6)) * smoothstep(0.0, R0 * 0.5, below) * exp(-below / (R0 * 8.0)) * up;
         c *= 1.0 - sh * R.splash.y;
+
+        // Resting on a surface, its light pools on what it touches: a small bright glow inside
+        // the shadow, gone once it lifts a few bell heights away.
+        float near = exp(-max(below, 0.0) / (R0 * 1.2)) * step(0.0, below);
+        float pool = exp(-dot(dxz, dxz) / sq(R0 * 1.1)) * near * up;
+        float3 glow = U.creatureColor.rgb * U.creatureLight.w * pool * (lin3 * 0.8 + 0.03);
+        c += glow * R.splash.x * (0.15 + 0.85 * dark) * size * 1.5;
     }
 
     // The meniscus: a thin bright line where the water meets the air.
