@@ -326,6 +326,10 @@ public enum RulesV1: LifeRules {
             // RulesV1 predates senses; it never sees them. (Added with the Sense event so the
             // switch stays exhaustive. No existing log contains a sense, so no life changes.)
             return
+        case .migrated:
+            // Never reaches a rule set: `Life` switches to the target version before applying it,
+            // and nothing migrates to version 1. Added with the event so the switch stays exhaustive.
+            return
         case .sessionBegan:
             let away = s.bond.lastSeenTick.map { s.tick - $0 } ?? 0
             let wasHibernating = s.hibernating

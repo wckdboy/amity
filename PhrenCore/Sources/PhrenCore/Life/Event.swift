@@ -99,6 +99,10 @@ public enum Event: Codable, Equatable, Sendable {
     case imagined(Thought)
     /// Something sensed in the world. Lives born under rules before version 2 ignore senses.
     case sensed(Sense)
+    /// The person chose to move it to a newer rule version (spec, determinism contract rule 9).
+    /// From this event on, its life follows those rules. Only forward; recorded with
+    /// `Life.migrate(toRules:at:)`, which refuses a downgrade or an unknown version.
+    case migrated(toRules: Int)
 }
 
 public struct LoggedEvent: Codable, Equatable, Sendable {

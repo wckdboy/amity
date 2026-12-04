@@ -189,6 +189,10 @@ public struct CreatureState: Codable, Equatable, Sendable {
 
     public var rng: Rng
 
+    /// What rule versions from 2 on add. Nil under RulesV1; a nil optional is skipped when
+    /// encoding, so V1 fingerprints and files are unchanged. Keep it the last property.
+    public var mind: Mind?
+
     public func has(_ first: First) -> Bool { firsts.contains(first) }
 
     /// Local second of the day, 0..<86400.

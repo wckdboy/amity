@@ -4,6 +4,8 @@ public enum LifeError: Error, Equatable, Sendable {
     case thoughtReferencesMissingMemories([Int64])
     case logOutOfOrder(index: Int)
     case unsupportedFormatVersion(Int)
+    /// A migration that doesn't move forward to a known rule version. It was not recorded.
+    case invalidMigration(from: Int, to: Int)
 }
 
 /// A state at a known point in the log, so loading doesn't replay a whole life.
@@ -19,20 +21,29 @@ public struct Life: Sendable {
     public let genome: Genome
     public let moment: Moment
     public let derivationVersion: Int
+    /// The rule version it was born under. Stored in the creature file; never changes.
     public let ruleVersion: Int
+    /// The rule version it lives under now: `ruleVersion`, or the target of the last
+    /// `.migrated` event in its log.
+    public private(set) var effectiveRuleVersion: Int
     public private(set) var log: [LoggedEvent]
     public private(set) var state: CreatureState
 
-    /// Validated when the life is created, so the lookup cannot fail afterwards.
-    private var rules: any LifeRules.Type { try! Rules.forVersion(ruleVersion) }
+    /// Validated whenever the version is set, so the lookup cannot fail afterwards.
+    private var rules: any LifeRules.Type { try! Rules.forVersion(effectiveRuleVersion) }
 
-    /// Hatches a new Phren from a moment. The person is there at birth.
+    /// Hatches a new Phren from a moment, under the current rules. The person is there at birth.
     public static func hatch(from moment: Moment) -> Life {
+        // Cannot throw: `Rules.current` is always registered.
+        hatch(from: moment, rules: try! Rules.forVersion(Rules.current))
+    }
+
+    /// Hatches a new Phren under a specific rule version (tests and tools).
+    public static func hatch(from moment: Moment, rules: any LifeRules.Type) -> Life {
         let genome = GenomeDerivation.derive(from: moment)
-        let rules = RulesV1.self
         var life = Life(
             genome: genome, moment: moment, derivationVersion: GenomeDerivation.version,
-            ruleVersion: rules.version, log: [],
+            ruleVersion: rules.version, effectiveRuleVersion: rules.version, log: [],
             state: rules.initialState(genome: genome, moment: moment))
         // Cannot throw: a session event carries no memory references.
         try! life.record(.sessionBegan, at: 0)
@@ -41,12 +52,13 @@ public struct Life: Sendable {
 
     private init(
         genome: Genome, moment: Moment, derivationVersion: Int, ruleVersion: Int,
-        log: [LoggedEvent], state: CreatureState
+        effectiveRuleVersion: Int, log: [LoggedEvent], state: CreatureState
     ) {
         self.genome = genome
         self.moment = moment
         self.derivationVersion = derivationVersion
         self.ruleVersion = ruleVersion
+        self.effectiveRuleVersion = effectiveRuleVersion
         self.log = log
         self.state = state
     }
@@ -56,21 +68,37 @@ public struct Life: Sendable {
         genome: Genome, moment: Moment, derivationVersion: Int, ruleVersion: Int,
         log: [LoggedEvent], snapshot: Snapshot? = nil
     ) throws {
-        let rules = try Rules.forVersion(ruleVersion)
+        let born = try Rules.forVersion(ruleVersion)
         for i in log.indices.dropFirst() where log[i].tick < log[i - 1].tick {
             throw LifeError.logOutOfOrder(index: i)
         }
+        // The rule version in effect before each event, checking every migration on the way.
+        var versions: [Int] = []
+        versions.reserveCapacity(log.count + 1)
+        var version = ruleVersion
+        for e in log {
+            versions.append(version)
+            if case .migrated(let target) = e.event {
+                try Self.checkMigration(from: version, to: target)
+                version = target
+            }
+        }
+        versions.append(version)
+
         // The log is the truth. A snapshot that doesn't fit it (edited, corrupt or stale) is
         // ignored and the life is rebuilt from birth instead.
-        let usable = snapshot.flatMap { Self.isConsistent($0, with: log) ? $0 : nil }
-        var state = usable?.state ?? rules.initialState(genome: genome, moment: moment)
-        for e in log.dropFirst(usable?.logCount ?? 0) {
+        let usable = snapshot.flatMap { Self.isConsistent($0, with: log, versions: versions) ? $0 : nil }
+        var state = usable?.state ?? born.initialState(genome: genome, moment: moment)
+        let start = usable?.logCount ?? 0
+        var rules = try Rules.forVersion(versions[start])
+        for e in log.dropFirst(start) {
             Self.advanceExactly(&state, to: e.tick, genome: genome, rules: rules)
+            if case .migrated(let target) = e.event { rules = try Rules.forVersion(target) }
             rules.apply(e.event, to: &state, genome: genome)
         }
         self.init(
             genome: genome, moment: moment, derivationVersion: derivationVersion,
-            ruleVersion: ruleVersion, log: log, state: state)
+            ruleVersion: ruleVersion, effectiveRuleVersion: version, log: log, state: state)
     }
 
     // MARK: Living
@@ -86,18 +114,38 @@ public struct Life: Sendable {
 
     /// Records something that happened at `tick` (clamped so the log never goes backwards),
     /// letting time pass up to it first.
+    ///
+    /// A `.migrated` event is checked first: one that doesn't move forward to a known rule version
+    /// throws `invalidMigration` or `unknownRuleVersion` and is not recorded. Time up to `tick`
+    /// still passes under the old rules; the new ones take over at the event.
     @discardableResult
     public mutating func record(_ event: Event, at tick: Int64) throws -> LoggedEvent {
+        if case .migrated(let target) = event {
+            try Self.checkMigration(from: effectiveRuleVersion, to: target)
+        }
         let at = max(tick, state.tick, log.last?.tick ?? 0)
         Self.advanceExactly(&state, to: at, genome: genome, rules: rules)
         if case .imagined(let thought) = event {
             let missing = thought.memoryRefs.filter { state.memory(id: $0) == nil }
             if !missing.isEmpty { throw LifeError.thoughtReferencesMissingMemories(missing) }
         }
+        if case .migrated(let target) = event { effectiveRuleVersion = target }
         rules.apply(event, to: &state, genome: genome)
         let logged = LoggedEvent(tick: at, event: event)
         log.append(logged)
         return logged
+    }
+
+    /// Moves this Phren to a newer rule version at `tick`, as a logged event (spec, determinism
+    /// contract rule 9). Opt-in and forward only.
+    @discardableResult
+    public mutating func migrate(toRules version: Int, at tick: Int64) throws -> LoggedEvent {
+        try record(.migrated(toRules: version), at: tick)
+    }
+
+    private static func checkMigration(from current: Int, to target: Int) throws {
+        guard target > current else { throw LifeError.invalidMigration(from: current, to: target) }
+        _ = try Rules.forVersion(target)
     }
 
     /// Like `advance`, but always lands exactly on `target`, finishing any partial hibernation hour
@@ -112,11 +160,14 @@ public struct Life: Sendable {
         }
     }
 
-    private static func isConsistent(_ snapshot: Snapshot, with log: [LoggedEvent]) -> Bool {
+    /// `versions[i]` is the rule version in effect before `log[i]`; it has one more entry than `log`.
+    private static func isConsistent(_ snapshot: Snapshot, with log: [LoggedEvent], versions: [Int]) -> Bool {
         let n = snapshot.logCount
         let s = snapshot.state
         guard n >= 0, n <= log.count, s.tick >= 0,
-            s.habits.count == Activity.allCases.count
+            s.habits.count == Activity.allCases.count,
+            // Rule versions from 2 on keep a mind; version 1 never has one.
+            (s.mind != nil) == (versions[n] >= 2)
         else { return false }
         if n > 0 && s.tick < log[n - 1].tick { return false }
         if n < log.count && s.tick > log[n].tick { return false }
