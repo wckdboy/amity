@@ -36,4 +36,5 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: cc.wckd.amity.phren
         TARGETED_DEVICE_FAMILY: "1"
         CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: XKA8CGC2AB
         ENABLE_PREVIEWS: YES
