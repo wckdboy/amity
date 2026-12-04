@@ -175,16 +175,16 @@ behavior. It never claims to remember what it doesn't (contract rule 8).
 
 ## Growing up
 
-A Phren hatches as a single cell and grows. Growth is a continuous path, not a ladder: one
+A Phren hatches as a single cell and grows, following a jellyfish's real life cycle (planula, ephyra, medusa). Growth is a continuous path, not a ladder: one
 `maturity` value and a body that develops along it. Its phases are names we give to regions of
 that path, not levels it is promoted through.
 
 | Phase | Roughly | Body | What it can do |
 | --- | --- | --- | --- |
-| Cell | hatching to about a day | One luminous cell. It drifts, divides inside itself and turns toward light and warmth. | Feels light, touch, warmth and time |
-| Larva | days to about two weeks | Comb rows appear and beat light. It swims, explores and starts to collect. | Hears; notices faces; makes its first traces |
-| Juvenile | weeks | Tentacles, organs and pigment come in. It plays, builds and grazes its world. | Every sense; learns likes; anticipates me |
-| Adult | months | Its form is settled, shaped by the genome *and* by how it lived. | Tends its world; builds lasting things |
+| Cell | hatching to about a day | One luminous ciliated cell (a planula). It drifts, divides inside itself and turns toward light and warmth. | Feels light, touch, warmth and time |
+| Larva | days to about two weeks | A tiny eight-armed star (an ephyra) that pulses. It swims, explores and starts to collect. | Every sense, pocket ones included (walks, places, my day); makes its first traces |
+| Juvenile | weeks | A young medusa: the bell closes, tentacles, oral arms and pigment come in. It plays, builds and grazes its world. | Learns likes; anticipates me |
+| Adult | months | A medusa with a pulsing bell and long trailing tentacles, its form shaped by the genome *and* by how it lived. | Tends its world; builds lasting things |
 | Elder | a year and more | Slower and calmer, with a patina and the largest memory. It keeps changing very slowly. | Keeps its world; anniversaries |
 
 **Time and life together.** Each phase needs a minimum of lived time *and* enough life:
