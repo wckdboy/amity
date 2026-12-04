@@ -1,4 +1,5 @@
 import MetalKit
+import os
 import PhrenCore
 import SwiftUI
 import UIKit
@@ -49,6 +50,13 @@ struct CreatureView: UIViewRepresentable {
         private var inFront = true
         private var observers: [NSObjectProtocol] = []
         private var thoughtScannedAt = -1
+        /// One interval per drawn frame (CPU side: update and encode), for Instruments and XCTest.
+        private let signposter = OSSignposter(subsystem: "sh.amity.phren", category: "Frame")
+        // Test mode only: frame-to-frame times, the probe for the UI tests, a perf log.
+        private let frameClock = FrameClock()
+        private var probedAt = Date.distantPast
+        private var perfLoggedAt = Date()
+        private var probeCounts = (logCount: -1, fields: [(String, String)]())
 
         init(store: Store, senses: SensorHub, bodyModel: BodyModel, expressive: Expressive) {
             self.store = store
@@ -91,6 +99,8 @@ struct CreatureView: UIViewRepresentable {
         func draw(in view: MTKView) {
             guard let renderer, let life = store.life, let drawable = view.currentDrawable,
                   let commandBuffer = renderer.makeCommandBuffer() else { return }
+            let frame = signposter.beginInterval("Frame")
+            defer { signposter.endInterval("Frame", frame) }
             let size = view.drawableSize
             bodyModel.aspect = Float(size.width / max(size.height, 1))
             // The phone's live senses, as plain numbers: tilt, shake, sound, a face. View only.
@@ -105,13 +115,73 @@ struct CreatureView: UIViewRepresentable {
             express(life: life, ambient: ambient)
             expressive.observe(bodyModel.expression, ambient: ambient, now: now)
             renderer.encode(commandBuffer, state: life.state, genome: life.genome, body: bodyModel, output: drawable.texture)
+            if TestMode.isOn {
+                // The interval between draws: the frame cadence MTKView manages to keep.
+                frameClock.presented(at: CACurrentMediaTime())
+                probe(life: life, renderer: renderer, now: now)
+            }
             commandBuffer.present(drawable)
             commandBuffer.commit()
         }
 
-        /// The body's cues, felt and heard.
+        /// Test mode: what the UI tests read (counts from the log, where the body is on screen,
+        /// frame and GPU times, thermal state), four times a second; a perf line every 15 s.
+        private func probe(life: Life, renderer: Renderer, now: Date) {
+            guard now.timeIntervalSince(probedAt) > 0.25 else { return }
+            probedAt = now
+            if probeCounts.logCount != life.log.count {
+                var touches: [Touch.Kind: Int] = [:]
+                var praise = 0, began = 0, ended = 0
+                for entry in life.log {
+                    switch entry.event {
+                    case .touch(let t): touches[t.kind, default: 0] += 1
+                    case .praise: praise += 1
+                    case .sessionBegan: began += 1
+                    case .sessionEnded: ended += 1
+                    default: break
+                    }
+                }
+                probeCounts = (life.log.count, [
+                    ("events", "\(life.log.count)"), ("pokes", "\(touches[.poke] ?? 0)"),
+                    ("strokes", "\(touches[.stroke] ?? 0)"), ("holds", "\(touches[.hold] ?? 0)"),
+                    ("shakes", "\(touches[.shake] ?? 0)"), ("praise", "\(praise)"),
+                    ("began", "\(began)"), ("ended", "\(ended)"),
+                ])
+            }
+            // The bell's centre in scene coordinates (0...1, y down), where a finger finds it.
+            let p = bodyModel.camera.viewProj * SIMD4<Float>(bodyModel.position, 1)
+            let x = p.w > 0 ? (p.x / p.w + 1) / 2 : -1, y = p.w > 0 ? (1 - p.y / p.w) / 2 : -1
+            let f = FrameClock.summarize(frameClock.snapshot())
+            let gpu = renderer.timing.summary
+            let thermal = TestMode.thermalName(ProcessInfo.processInfo.thermalState)
+            let perf: [(String, String)] = [
+                ("body", String(format: "%.3f,%.3f", x, y)), ("frames", "\(f.frames)"),
+                ("fps", String(format: "%.1f", f.fps)), ("p50", String(format: "%.2f", f.median)),
+                ("p95", String(format: "%.2f", f.p95)), ("p99", String(format: "%.2f", f.p99)),
+                ("dropped", "\(f.dropped)"), ("gpu50", String(format: "%.2f", gpu.median)),
+                ("gpu95", String(format: "%.2f", gpu.p95)), ("thermal", thermal),
+            ]
+            TestProbe.shared.set(probeCounts.fields + perf)
+            if now.timeIntervalSince(perfLoggedAt) >= 15 {
+                perfLoggedAt = now
+                let line = ISO8601DateFormatter().string(from: now) + " "
+                    + perf.dropFirst().map { "\($0.0)=\($0.1)" }.joined(separator: " ") + "\n"
+                TestMode.log.log("perf \(line, privacy: .public)")
+                // Only ever next to the test creature, in PhrenTest/.
+                let url = store.fileURL.deletingLastPathComponent().appending(path: "perf.log")
+                if let handle = try? FileHandle(forWritingTo: url) {
+                    handle.seekToEndOfFile()
+                    handle.write(Data(line.utf8))
+                    try? handle.close()
+                } else {
+                    try? Data(line.utf8).write(to: url)
+                }
+            }
+        }
+
+        /// The body's cues, felt and heard. Never in test mode.
         private func express(life: Life, ambient: Ambient) {
-            let active = inFront && UIApplication.shared.applicationState == .active
+            let active = inFront && !TestMode.isOn && UIApplication.shared.applicationState == .active
             if active && expressive.hapticsOn { haptics.start() } else { haptics.stop() }
             if active && expressive.voiceOn { voice.start(genome: life.genome) } else { voice.stop() }
             let asleep = life.state.activity == .sleep
