@@ -61,10 +61,44 @@ class PhrenUITestCase: XCTestCase {
         app.coordinate(withNormalizedOffset: CGVector(dx: x, dy: y))
     }
 
+    /// Where the bell's centre is now, even partly off screen; nil before the probe has a frame or
+    /// while the bell is behind the camera (the probe reports `-1,-1` then).
+    func bodyCentre() -> (x: Double, y: Double)? {
+        guard let s = probe()["body"] else { return nil }
+        let xy = s.split(separator: ",").compactMap { Double($0) }
+        guard xy.count == 2, xy.allSatisfy({ $0.isFinite && $0 > -0.5 && $0 < 1.5 }) else { return nil }
+        return (xy[0], xy[1])
+    }
+
+    /// Where "beside it" may be: clear of the pool's surface (the strip at 0.06...0.18 from the
+    /// top, where a press goes into the room) and of the screen's edges.
+    static let besideSpots: [(x: Double, y: Double)] = [0.15, 0.5, 0.85].flatMap { x in
+        [0.3, 0.45, 0.6, 0.75, 0.85].map { y in (x: x, y: y) }
+    }
+
+    /// The spot beside it farthest from the body, in screen points (the screen is taller than it is
+    /// wide). Looks twice, a moment apart, and also keeps clear of where the body is heading. The
+    /// probe trails the body by up to a quarter of a second, so reads it fresh on every call.
+    func emptySpot() -> (x: Double, y: Double) {
+        let first = bodyCentre()
+        pause(0.3)
+        guard let now = bodyCentre() else { return (0.15, 0.75) }
+        let was = first ?? now
+        let ahead = (x: now.x + 2 * (now.x - was.x), y: now.y + 2 * (now.y - was.y))
+        let size = app.frame.size
+        let w = size.width > 0 ? Double(size.width) : 1, h = size.height > 0 ? Double(size.height) : 2
+        func distance(_ a: (x: Double, y: Double), _ b: (x: Double, y: Double)) -> Double {
+            let dx = (a.x - b.x) * w, dy = (a.y - b.y) * h
+            return (dx * dx + dy * dy).squareRoot()
+        }
+        let clearance = { (s: (x: Double, y: Double)) in min(distance(s, now), distance(s, ahead)) }
+        return Self.besideSpots.max { clearance($0) < clearance($1) } ?? (0.15, 0.75)
+    }
+
     /// A point well away from the body, for taps "beside it" and the inspector.
     func emptyPoint() -> XCUICoordinate {
-        let b = bodyPoint() ?? (0.5, 0.5)
-        return point(b.x < 0.5 ? 0.88 : 0.12, b.y < 0.5 ? 0.88 : 0.12)
+        let s = emptySpot()
+        return point(s.x, s.y)
     }
 
     /// Does `gesture` at the body until the probe's `key` count rises, a few tries at most (the
@@ -91,12 +125,21 @@ class PhrenUITestCase: XCTestCase {
         }
     }
 
+    /// A long, still press beside the body. Each try picks its spot again from where the body is
+    /// then, so a body that drifted under the last spot is not pressed again.
     func openInspector() {
+        var tries: [String] = []
         for _ in 0..<3 {
-            emptyPoint().press(forDuration: 2.0)
+            let spot = emptySpot()
+            let body = bodyCentre().map { String(format: "%.2f,%.2f", $0.x, $0.y) } ?? "unknown"
+            let holds = count("holds")
+            point(spot.x, spot.y).press(forDuration: 2.0)
             if app.navigationBars["Inspector"].waitForExistence(timeout: 4) { return }
+            tries.append(String(format: "pressed %.2f,%.2f with the body at %@ (holds +%d)",
+                                spot.x, spot.y, body, count("holds") - holds))
+            pause(1)
         }
-        XCTFail("inspector did not open")
+        XCTFail("inspector did not open: " + tries.joined(separator: "; "))
     }
 
     /// Scrolls the inspector until a section header (or any text) with this label is visible.
