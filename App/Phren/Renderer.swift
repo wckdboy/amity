@@ -70,6 +70,16 @@ final class Renderer {
     private var smooth: [SIMD3<Float>] = []
     private var scratch: [SIMD3<Float>] = []
     private var glow: [GlowPoint] = []
+
+    // The moment's water: the surface waves, the wake behind the bell, the last touch's vortex.
+    private var surface = WaterSurface()
+    private var surfaceTextures: [MTLTexture] = []
+    private var wake: Float = 0
+    private var lastContraction: Float = 0
+    private var lastBurstAge: Float = 100
+    private var lastTime: Double?
+    private var seed: UInt64 = 0x2545_F491_4F6C_DD1D
+    private var flow = Flow()
     private var ribbonIndexBuffers: [MTLBuffer] = []
 
     init(device: MTLDevice, library: MTLLibrary, outputFormat: MTLPixelFormat) throws {
@@ -151,6 +161,12 @@ final class Renderer {
             guard let ri = device.makeBuffer(length: MemoryLayout<UInt32>.stride * Self.maxRibbonIndices, options: .storageModeShared)
             else { throw RendererError.setup("ribbon indices") }
             ribbonBuffers.append(r); sparkBuffers.append(s); objectBuffers.append(o); ribbonIndexBuffers.append(ri)
+            let sd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Float, width: WaterSurface.n,
+                                                              height: WaterSurface.n, mipmapped: false)
+            sd.usage = .shaderRead
+            sd.storageMode = .shared
+            guard let st = device.makeTexture(descriptor: sd) else { throw RendererError.setup("surface") }
+            surfaceTextures.append(st)
         }
         smooth.reserveCapacity(256)
         scratch.reserveCapacity(64)
@@ -178,6 +194,14 @@ final class Renderer {
         guard let scene = targets.scene, let depth = targets.depth, let msaaColor = targets.msaaColor,
               let msaaDepth = targets.msaaDepth, let jelly = targets.jelly, let ldr = targets.ldr else { return }
 
+        stepWater(body: body)
+        let surfaceTexture = surfaceTextures[frameIndex]
+        surface.height.withUnsafeBytes { bytes in
+            if let base = bytes.baseAddress {
+                surfaceTexture.replace(region: MTLRegionMake2D(0, 0, WaterSurface.n, WaterSurface.n), mipmapLevel: 0,
+                                       withBytes: base, bytesPerRow: WaterSurface.n * 4)
+            }
+        }
         var U = uniforms(state: state, genome: genome, body: body)
         let ribbonIndexCount = fillRibbons(state: state, genome: genome, body: body, vertices: ribbonBuffers[frameIndex],
                                            indices: ribbonIndexBuffers[frameIndex])
@@ -198,6 +222,7 @@ final class Renderer {
         if let e = commandBuffer.makeRenderCommandEncoder(descriptor: p1) {
             e.label = "scene"
             e.setRenderPipelineState(background)
+            e.setFragmentTexture(surfaceTexture, index: 0)
             e.setDepthStencilState(alwaysWrite)
             e.setFragmentBytes(&U, length: uSize, index: 0)
             e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
@@ -223,7 +248,7 @@ final class Renderer {
             e.setRenderPipelineState(snow)
             e.setDepthStencilState(lessRead)
             e.setVertexBytes(&U, length: uSize, index: 0)
-            e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: 900)
+            e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: 1500)
 
             if ribbonIndexCount > 0 {
                 // Flora, oral arms and tentacles: one indexed draw.
@@ -283,7 +308,7 @@ final class Renderer {
                 e.setRenderPipelineState(cilia)
                 e.setDepthStencilState(lessRead)
                 e.setVertexBytes(&U, length: uSize, index: 0)
-                e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 12, instanceCount: 700)
+                e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 12, instanceCount: 1100)
             }
             if planulaWeight < 1 {
                 e.setRenderPipelineState(bellFront)
@@ -369,6 +394,52 @@ final class Renderer {
         bind(e)
         e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         e.endEncoding()
+    }
+
+    // MARK: The moment's water
+
+    private func random() -> Float {
+        seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+        return Float(seed >> 40) / Float(1 << 24)
+    }
+
+    /// Steps the surface waves and the wake. Each contraction's onset and each touch drop a ripple
+    /// above the creature; sound and shaking scatter small ones.
+    private func stepWater(body: BodyModel) {
+        let dt = Float(min(max(body.time - (lastTime ?? body.time), 0), 0.1))
+        lastTime = body.time
+        let p = body.position
+        let depth = max(WaterSurface.y - p.y, 0.5)
+        let reach = exp(-depth * 0.12)
+        let c = body.contraction
+        if c > 0.25 && lastContraction <= 0.25 {
+            surface.drop(x: p.x, z: p.z, amount: 0.5 * reach, radius: 0.5 + body.bell.R * 0.4)
+        }
+        let squeeze = max(c - lastContraction, 0)
+        lastContraction = c
+        if body.burstAge < lastBurstAge {
+            surface.drop(x: p.x, z: p.z, amount: 0.9 * body.burstStrength, radius: 0.6)
+        }
+        lastBurstAge = body.burstAge
+        let stir = body.loudness * 5 + body.turbulence * 12
+        if random() < dt * stir {
+            let x = (random() - 0.5) * 10, z = (random() - 0.5) * 10 - 3
+            surface.drop(x: x, z: z, amount: 0.25 + 0.3 * random(), radius: 0.35)
+        }
+        surface.step(dt: dt)
+
+        // The wake: each squeeze adds to it, and it fades over a second or two.
+        let decay = exp(-dt * 1.3)
+        wake = wake * decay + squeeze * 2.5
+        flow.wake = min(wake, 1.5)
+        flow.wakeAxis = -body.axis
+        flow.origin = p
+        flow.radius = body.bell.R
+        let ageFade = exp(-body.burstAge * 0.7)
+        flow.vortex = body.burstStrength * ageFade
+        flow.vortexAt = body.bell.toWorld(body.burstPoint)
+        let eye = body.camera.eye
+        flow.viewAxis = simd_normalize(p - eye)
     }
 
     // MARK: Targets
@@ -500,6 +571,44 @@ final class Renderer {
         U.dof = SIMD4<Float>(focus, 1.2 + b.R, 1, 0)
         U.post = SIMD4<Float>(0.06, 0.85 + 0.3 * wLight, 0.02, 0.4)
         U.seabed = SIMD4<Float>(Water.seabedY, (0.25 + 0.9 * wLight) * (1 - 0.4 * winter), renderScale, min(ripple + body.loudness, 1.5))
+
+        // Day and night blend from the world's light: in the dark the creature and its flora are
+        // the only light there is.
+        let dark = 1 - wLight
+        U.daylight = SIMD4<Float>(wLight, dark, 0, 0)
+        // Its own light, in its first hue: a moving lamp that lights the snow, flora and sand.
+        let glowGene = Float(form.organGlow)
+        let pulseLight = 1 + 0.35 * max(b.contraction, 0)
+        let creatureI = (0.12 + 0.9 * dark) * (0.6 + 0.6 * glowGene) * pulseLight * (1 - 0.5 * Float(stage.planula))
+        let lampColor = Color3.linear(g.hues[0], 0.55, 1) * 0.6 + SIMD3<Float>(0.3, 0.45, 0.5) * 0.4
+        U.creatureLight = body.position.w(creatureI)
+        U.creatureColor = lampColor.w(2.2 + 2.5 * b.R)
+        var lights = FrameUniforms.six, colors = FrameUniforms.six
+        if let world {
+            withUnsafeMutableBytes(of: &lights) { lp in
+                withUnsafeMutableBytes(of: &colors) { cp in
+                    let l = lp.bindMemory(to: SIMD4<Float>.self), c = cp.bindMemory(to: SIMD4<Float>.self)
+                    for (i, patch) in world.patches.prefix(6).enumerated() {
+                        let base = Water.floor(x: patch.x, y: patch.y)
+                        let lift = SIMD3<Float>(0, patch.kind == .plankton ? 1.4 : 0.4, 0)
+                        let biomass = Float(patch.biomass)
+                        let intensity = biomass * (0.05 + 0.5 * dark) * (1 - 0.7 * winter)
+                        l[i] = (base + lift).w(intensity)
+                        let kindColor = Flora.color(patch.kind)
+                        c[i] = kindColor.w(1.2 + 1.5 * biomass)
+                    }
+                }
+            }
+        }
+        U.floraLights = lights
+        U.floraColors = colors
+        U.flow = SIMD4<Float>(flow.wake, flow.vortex, body.burstAge, 0.25)
+        U.wakeAxis = flow.wakeAxis.w(b.R)
+        U.vortex = flow.vortexAt.w(0)
+        U.surface = SIMD4<Float>(WaterSurface.y, WaterSurface.origin.x, WaterSurface.origin.y, WaterSurface.size)
+        // Rack focus: close to the lens, the depth of field narrows and the world falls soft.
+        let near = min(max((7 - focus) / 4, 0), 1)
+        U.dof = SIMD4<Float>(focus, (1.2 + b.R) * (1 - 0.5 * near), 1 + 0.6 * near, 0)
         return U
     }
 
@@ -513,7 +622,7 @@ final class Renderer {
         glow.removeAll(keepingCapacity: true)
         let g = genome.body
         if let world = state.world {
-            Flora.build(world: world, traces: state.traces, time: body.time, slosh: body.slosh, turbulence: body.turbulence,
+            Flora.build(world: world, traces: state.traces, time: body.time, slosh: body.slosh, turbulence: body.turbulence, flow: flow,
                         tint: Color3.linear(g.hues[1], 0.6, 1), writer: &w, glow: &glow, scratch: &scratch)
         }
         let R = body.bell.R
