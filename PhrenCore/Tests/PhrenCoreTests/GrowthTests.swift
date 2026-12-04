@@ -76,8 +76,9 @@ struct GrowthTests {
         var larva = cell
         try larva.record(.sessionEnded, at: 60)
         larva.advance(to: 2 * Scenario.day)
-        #expect(larva.perceives(.sound) && larva.perceives(.presence))
-        #expect(!larva.perceives(.motion) && !larva.perceives(.place) && !larva.perceives(.activity))
+        #expect(larva.state.growth?.phase == .larva)
+        // Pocket-first: from the larva on it perceives everything.
+        for channel in Sense.Channel.allCases { #expect(larva.perceives(channel), "\(channel)") }
 
         let juvenile = Scenario.juvenile
         for channel in Sense.Channel.allCases { #expect(juvenile.perceives(channel)) }
@@ -296,5 +297,29 @@ struct WorldTests {
         s.tick = 225 * Scenario.day + (12 * Scenario.hour - Int64(s.localSecondOfDay))
         s.tick += 6 * Scenario.hour  // 18:00 local in summer: still light
         #expect(RulesV2.daylight(s, season: RulesV2.season(s)) > 0.5)
+    }
+}
+
+@Suite("RulesV2: pocket-first")
+struct PocketFirstTests {
+    /// Walks, places and the person's day feed a larva, so it grows sooner than one that waits.
+    @Test func aLarvaIsNourishedByLifeOutside() throws {
+        var waited = Life.hatch(from: Scenario.dusk)
+        try waited.record(.sessionEnded, at: 60)
+        waited.advance(to: 2 * Scenario.day)
+        #expect(waited.state.growth?.phase == .larva)
+        var walked = waited
+        let t0 = waited.state.tick
+        for d in 0..<Int64(3) {
+            let t = t0 + d * Scenario.day + 3 * Scenario.hour
+            try walked.record(.sensed(Sense(.motion, "walking", level: 0.6)), at: t)
+            try walked.record(.sensed(Sense(.place, "familiar", level: 0.3)), at: t + 600)
+            try walked.record(.sensed(Sense(.activity, "walked", level: 0.7)), at: t + 1200)
+            try walked.record(.sensed(Sense(.motion, "still", level: 0.1)), at: t + 1800)
+        }
+        waited.advance(to: t0 + 3 * Scenario.day)
+        walked.advance(to: t0 + 3 * Scenario.day)
+        #expect(walked.state.growth!.maturity > waited.state.growth!.maturity)
+        #expect(walked.state.growth!.exposure.carried > waited.state.growth!.exposure.carried)
     }
 }

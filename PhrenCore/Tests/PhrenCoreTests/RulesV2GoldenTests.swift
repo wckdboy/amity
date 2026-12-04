@@ -10,11 +10,12 @@ import Testing
 /// RulesV2 is not frozen until the first creature hatches under it (or migrates to it) on a
 /// device; until then these may change, explicitly, with old and new values in the commit.
 /// History: b508905ed69a0495 / 987c48018eb1a8e2 (senses), then the values below (growing up and
-/// its world; the sensing scenario now starts from a raised juvenile).
+/// its world; the sensing scenario now starts from a raised juvenile), then migrated life
+/// 1b004e0998a7f68c -> 8c64cd816d738e4e (pocket-first: a larva perceives motion, place, activity).
 @Suite("RulesV2 golden")
 struct RulesV2GoldenTests {
     static let sensingLifeFingerprint = "571ce7e57c8d1c94"
-    static let migratedLifeFingerprint = "1b004e0998a7f68c"
+    static let migratedLifeFingerprint = "8c64cd816d738e4e"
 
     @Test func scriptedSensingLifeIsFrozen() throws {
         let life = try Scenario.liveSensing()

@@ -33,14 +33,13 @@ extension RulesV2 {
     // MARK: What each phase can do
 
     /// Which senses reach it at each phase (spec, *Growing up*). A cell feels light, warmth
-    /// (weather, power), touch through the glass (handling) and nearness; a larva starts to hear
-    /// and to notice faces; a juvenile perceives everything: being carried, places, and what you
-    /// did while away.
+    /// (weather, power), touch through the glass (handling) and nearness. From the larva on it
+    /// perceives everything: it hears, notices faces, and, pocket-first (spec, *Sensing the
+    /// world*), feels being carried, places, and what you did while away, all of which feed it.
     public static func perceives(_ channel: Sense.Channel, at phase: Phase) -> Bool {
         switch channel {
         case .light, .weather, .handling, .proximity, .power: true
-        case .sound, .presence: phase >= .larva
-        case .motion, .place, .activity: phase >= .juvenile
+        case .sound, .presence, .motion, .place, .activity: phase >= .larva
         }
     }
 
