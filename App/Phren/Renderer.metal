@@ -1,0 +1,749 @@
+// Phren's 3D renderer: deep water, a seabed with caustics and the things it made, marine snow,
+// tentacles and oral arms, and the jellyfish itself as real translucent geometry, lit in HDR and
+// finished with bloom, depth of field, tonemapping, grain and a vignette.
+//
+// Passes (see Renderer.swift): scene (water, seabed, traces, snow, ribbons, bell back faces)
+// into an HDR target; jelly (the scene copied, then bell front faces and the planula refracting
+// it, then sparks) into a 4x MSAA target resolved to HDR; bloom down and up; composite with depth
+// of field and tonemapping into LDR; MetalFX upscale; present with grain.
+
+#include <metal_stdlib>
+using namespace metal;
+
+constant float TAU = 6.28318530718;
+
+struct Uniforms {
+    float4x4 viewProj;
+    float4x4 invViewProj;
+    float4x4 view;
+    float4x4 bellModel;
+    float4 camPos;      // xyz, time
+    float4 screen;      // w, h, 1/w, 1/h
+    float4 lightDir;
+    float4 fog;
+    float4 waterTop;
+    float4 waterBottom;
+    float4 hue0, hue1, hue2;
+    float4 bellA;       // R, H, cut, phiMax
+    float4 bellB;       // innerR, innerH, innerPhiMax, jiggle
+    float4 bellC;       // contraction, arms, web, scallops
+    float4 bellD;       // scallopDepth, canals, branched, canalLevel
+    float4 bellE;       // marginLevel, gonadLevel, gonadShape, gonadSize
+    float4 mood;        // iridescence, light, valence, unease
+    float4 mood2;       // scatter, sleeping, night, flinch
+    float4 mood3;       // warmth, arousal, curiosity, glow
+    float4 mood4;       // milk, patina, planula weight, cilia phase
+    float4 burst;       // object xyz, age
+    float4 touch;       // strength, warm, strokeAt, strokeLevel
+    float4 touch2;      // strokePhase, hold, maturity, squash
+    float4 planula;     // half-length, radius, spin, 0
+    float4 dof;         // focus, range, max blur, 0
+    float4 post;        // bloom, exposure, grain, vignette
+    float4 seabed;      // y, caustics, render scale, 0
+};
+
+// MARK: Helpers
+
+float sq(float x) { return x * x; }
+float bump(float x) { return max(1.0 - x * x, 0.0); }
+float hash11(float x) { return fract(sin(x * 127.1 + 311.7) * 43758.5453); }
+float hash21(float2 p) { return fract(sin(dot(p, float2(127.1, 311.7))) * 43758.5453); }
+
+float3 spectrum(float x) {
+    float3 c = float3(bump((x - 0.18) / 0.26) + 0.45 * bump((x - 0.98) / 0.14),
+                      bump((x - 0.48) / 0.25),
+                      bump((x - 0.78) / 0.25));
+    return c * 0.9 + 0.08;
+}
+
+// Thin-film interference for a film `d` nanometres thick seen at cos(angle) `c`: the colours of a
+// soap bubble or a comb plate.
+float3 thinFilm(float d, float c) {
+    float3 lambda = float3(650.0, 532.0, 450.0);
+    float opd = 2.0 * 1.36 * d * sqrt(max(1.0 - (1.0 - c * c) / (1.36 * 1.36), 0.0));
+    return 0.5 + 0.5 * cos(TAU * opd / lambda);
+}
+
+float3 fogged(float3 c, float dist, constant Uniforms &U) {
+    float f = 1.0 - exp(-dist * U.fog.w);
+    return mix(c, U.fog.rgb, f);
+}
+
+// The water seen along a direction: lighter toward the surface, a soft sun glow from above.
+float3 environment(float3 d, constant Uniforms &U) {
+    float3 c = mix(U.waterBottom.rgb, U.waterTop.rgb, smoothstep(-0.7, 0.9, d.y));
+    float s = max(dot(d, U.lightDir.xyz), 0.0);
+    c += U.waterTop.rgb * 0.8 * pow(s, 6.0) + float3(0.6, 0.8, 1.0) * 0.3 * pow(s, 120.0);
+    return c;
+}
+
+struct FullscreenOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+vertex FullscreenOut fullscreenVertex(uint vid [[vertex_id]]) {
+    float2 p = float2((vid << 1) & 2, vid & 2);
+    FullscreenOut o;
+    o.position = float4(p * 2.0 - 1.0, 0.0, 1.0);
+    o.uv = float2(p.x, 1.0 - p.y);
+    return o;
+}
+
+// MARK: Water, light shafts and seabed
+
+// Caustics: light focused by the rippling surface, a net of bright lines drifting on the sand.
+float caustic(float2 p, float t) {
+    float2 q = p * 1.7;
+    for (int i = 0; i < 3; i++) {
+        float fi = float(i);
+        q += float2(sin(q.y * 1.3 + t * 0.55 + fi * 1.7), cos(q.x * 1.1 - t * 0.47 + fi * 2.3)) * 0.55;
+    }
+    float v = abs(sin(q.x) + sin(q.y) + 0.6 * sin((q.x + q.y) * 0.7));
+    return exp(-v * v * 6.0);
+}
+
+// Light shafts: brightness of the light reaching point `p`, from a rippled surface above.
+float shafts(float3 p, constant Uniforms &U) {
+    float3 L = U.lightDir.xyz;
+    float surface = 7.0;
+    float2 s = p.xz + L.xz * (surface - p.y) / max(L.y, 0.2);
+    float t = U.camPos.w;
+    float a = sin(s.x * 1.4 + t * 0.08 + sin(s.y * 0.5) * 1.5) * sin(s.y * 1.1 - t * 0.06 + sin(s.x * 0.4));
+    float beam = pow(saturate(0.5 + 0.5 * a), 7.0);
+    return beam * exp(-(surface - p.y) * 0.09);
+}
+
+struct BackgroundOut {
+    float4 color [[color(0)]];
+    float depth [[depth(any)]];
+};
+
+fragment BackgroundOut backgroundFragment(FullscreenOut in [[stage_in]], constant Uniforms &U [[buffer(0)]]) {
+    float2 ndc = float2(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
+    float4 a = U.invViewProj * float4(ndc, 0.0, 1.0);
+    float4 b = U.invViewProj * float4(ndc, 1.0, 1.0);
+    float3 ro = a.xyz / a.w;
+    float3 rd = normalize(b.xyz / b.w - ro);
+
+    float3 col = environment(rd, U);
+    float hitT = 40.0;
+    float depthOut = 1.0;
+    float seaY = U.seabed.x;
+    if (rd.y < -0.001) {
+        float t = (seaY - ro.y) / rd.y;
+        if (t > 0.0 && t < 40.0) {
+            hitT = t;
+            float3 p = ro + rd * t;
+            float2 g = p.xz;
+            // Sand: dim, softly rippled, with caustics drifting over it.
+            float ripple = 0.5 + 0.5 * sin(g.x * 3.1 + sin(g.y * 1.7) * 2.0) * sin(g.y * 2.3);
+            float3 sand = (U.waterTop.rgb * 0.6 + float3(0.004, 0.0045, 0.005)) * (0.75 + 0.25 * ripple);
+            float c = caustic(g, U.camPos.w) * 0.7 + caustic(g * 1.9 + 3.1, U.camPos.w * 1.3) * 0.35;
+            sand += mix(float3(0.5, 0.75, 1.0), U.hue1.rgb, 0.3) * c * 0.05 * U.seabed.y;
+            // The floor fades into the dark a few metres off: no horizon.
+            col = mix(col, fogged(sand, t, U), exp(-max(t - 4.0, 0.0) * 0.18));
+            float4 clip = U.viewProj * float4(p, 1.0);
+            depthOut = clip.z / clip.w;
+        }
+    }
+    // God rays: a short jittered march through the water toward what the ray hits.
+    float steps = 7.0;
+    float end = min(hitT, 18.0);
+    float j = hash21(in.position.xy + fract(U.camPos.w) * 61.0);
+    float acc = 0.0;
+    for (int i = 0; i < 7; i++) {
+        float tt = (float(i) + j) / steps * end;
+        float3 p = ro + rd * tt;
+        acc += shafts(p, U) * exp(-tt * 0.07);
+    }
+    col += (U.waterTop.rgb * 2.5 + float3(0.01, 0.015, 0.02)) * acc / steps * end * 0.12 * U.lightDir.w;
+
+    BackgroundOut o;
+    o.color = float4(col, 1.0);
+    o.depth = depthOut;
+    return o;
+}
+
+// MARK: Things it made: glass beads and woven rings on the seabed
+
+struct ObjectInstance {
+    float4x4 model;
+    float4 color;    // rgb, kind (0 bead, 1 ring)
+    float4 params;   // phase, age fade, 0, 0
+};
+
+struct ObjectOut {
+    float4 position [[position]];
+    float3 world;
+    float3 normal;
+    float3 local;
+    float4 color;
+    float4 params;
+};
+
+vertex ObjectOut objectVertex(uint vid [[vertex_id]], uint iid [[instance_id]],
+                              const device float4 *verts [[buffer(0)]],
+                              const device ObjectInstance *inst [[buffer(1)]],
+                              constant Uniforms &U [[buffer(2)]]) {
+    float4 p = verts[vid * 2];
+    float4 n = verts[vid * 2 + 1];
+    ObjectInstance I = inst[iid];
+    float4 w = I.model * float4(p.xyz, 1.0);
+    ObjectOut o;
+    o.position = U.viewProj * w;
+    o.world = w.xyz;
+    o.normal = normalize((I.model * float4(n.xyz, 0.0)).xyz);
+    o.local = p.xyz;
+    o.color = I.color;
+    o.params = I.params;
+    return o;
+}
+
+fragment float4 objectFragment(ObjectOut in [[stage_in]], constant Uniforms &U [[buffer(0)]]) {
+    float3 V = normalize(U.camPos.xyz - in.world);
+    float3 N = normalize(in.normal);
+    float nv = saturate(dot(N, V));
+    float fres = 0.04 + 0.96 * pow(1.0 - nv, 5.0);
+    float3 hue = in.color.rgb;
+    float3 c;
+    if (in.color.w < 0.5) {
+        // A glass bead: dark glass, a glowing seed, a rim of sky, a sliver of spectrum.
+        float seed = pow(nv, 5.0);
+        c = hue * 0.06 + hue * seed * 1.6;
+        c += environment(reflect(-V, N), U) * fres * 3.0;
+        float ang = atan2(in.local.z, in.local.x);
+        c += spectrum(fract(ang / TAU + U.camPos.w * 0.05 + in.params.x)) * pow(1.0 - nv, 3.0) * 0.6;
+    } else {
+        // A woven ring of shed tentacle: fine glowing threads.
+        float weave = 0.5 + 0.5 * sin(atan2(in.local.z, in.local.x) * 40.0 + in.local.y * 30.0);
+        c = hue * (0.25 + 0.9 * weave) + float3(1.0) * fres * 0.5;
+    }
+    c *= in.params.y;
+    c = fogged(c, length(U.camPos.xyz - in.world), U);
+    return float4(c, 1.0);
+}
+
+// MARK: Marine snow, sparks and flecks: instanced billboards with depth
+
+struct ParticleOut {
+    float4 position [[position]];
+    float2 q;
+    float4 color;
+};
+
+// Snow: positions come from the instance index and time, nothing from the CPU.
+vertex ParticleOut snowVertex(uint vid [[vertex_id]], uint iid [[instance_id]], constant Uniforms &U [[buffer(0)]]) {
+    float fi = float(iid);
+    float t = U.camPos.w;
+    float3 p = float3(hash11(fi * 1.3) * 14.0 - 7.0, hash11(fi * 2.7) * 13.0 - 6.0, hash11(fi * 4.1) * 16.0 - 11.0);
+    float speed = 0.02 + 0.05 * hash11(fi * 5.9);
+    p.y = fract((p.y + 6.0 - t * speed) / 13.0) * 13.0 - 6.0;
+    p.x += sin(t * 0.07 + fi) * 0.3;
+    float3 toCam = U.camPos.xyz - p;
+    float dist = length(toCam);
+    // Out of focus, a flake opens into a dim disc.
+    float coc = saturate(abs(dist - U.dof.x) / (U.dof.y * 4.0));
+    float size = (0.012 + 0.012 * hash11(fi * 7.7)) * (1.0 + coc * 5.0);
+    float3 right = normalize(float3(U.view[0][0], U.view[1][0], U.view[2][0]));
+    float3 up = normalize(float3(U.view[0][1], U.view[1][1], U.view[2][1]));
+    float2 corner = float2((vid & 1) ? 1.0 : -1.0, (vid & 2) ? 1.0 : -1.0);
+    float3 w = p + (right * corner.x + up * corner.y) * size;
+    ParticleOut o;
+    o.position = U.viewProj * float4(w, 1.0);
+    o.q = corner;
+    float a = (0.35 + 0.4 * hash11(fi * 9.1)) / (1.0 + coc * 6.0) * exp(-dist * 0.05);
+    o.color = float4(mix(float3(0.75, 0.85, 1.0), U.hue1.rgb, 0.2) * a * 0.12, 0.0);
+    return o;
+}
+
+struct SparkInstance {
+    float4 position;   // xyz, size
+    float4 color;      // rgb (premultiplied intensity), streak
+    float4 velocity;   // xyz, 0
+};
+
+vertex ParticleOut sparkVertex(uint vid [[vertex_id]], uint iid [[instance_id]],
+                               const device SparkInstance *sp [[buffer(0)]],
+                               constant Uniforms &U [[buffer(1)]]) {
+    SparkInstance s = sp[iid];
+    float3 right = normalize(float3(U.view[0][0], U.view[1][0], U.view[2][0]));
+    float3 up = normalize(float3(U.view[0][1], U.view[1][1], U.view[2][1]));
+    float2 corner = float2((vid & 1) ? 1.0 : -1.0, (vid & 2) ? 1.0 : -1.0);
+    float3 w = s.position.xyz + (right * corner.x + up * corner.y) * s.position.w;
+    ParticleOut o;
+    o.position = U.viewProj * float4(w, 1.0);
+    o.q = corner;
+    o.color = s.color;
+    return o;
+}
+
+fragment float4 particleFragment(ParticleOut in [[stage_in]]) {
+    float r2 = dot(in.q, in.q);
+    if (r2 > 1.0) { discard_fragment(); }
+    float core = exp(-r2 * 9.0);
+    float halo = (1.0 - r2) * 0.35;
+    return float4(in.color.rgb * (core * 2.0 + halo), 0.0);
+}
+
+// MARK: Tentacles and oral arms: camera-facing ribbons built on the CPU each frame
+
+struct RibbonVertex {
+    float4 position;   // xyz, across (-1..1)
+    float4 data;       // along (0..1), kind (0 tentacle, 1 oral arm), id, alpha
+};
+
+struct RibbonOut {
+    float4 position [[position]];
+    float3 world;
+    float across;
+    float along;
+    float kind;
+    float id;
+    float alpha;
+};
+
+vertex RibbonOut ribbonVertex(uint vid [[vertex_id]], const device RibbonVertex *v [[buffer(0)]],
+                              constant Uniforms &U [[buffer(1)]]) {
+    RibbonVertex r = v[vid];
+    RibbonOut o;
+    o.position = U.viewProj * float4(r.position.xyz, 1.0);
+    o.world = r.position.xyz;
+    o.across = r.position.w;
+    o.along = r.data.x;
+    o.kind = r.data.y;
+    o.id = r.data.z;
+    o.alpha = r.data.w;
+    return o;
+}
+
+fragment float4 ribbonFragment(RibbonOut in [[stage_in]], constant Uniforms &U [[buffer(0)]]) {
+    float a = abs(in.across);
+    float t = U.camPos.w;
+    float dist = length(U.camPos.xyz - in.world);
+    if (in.kind < 0.5) {
+        // A tentacle: a thin glass thread, a bright core, stinging cells catching light.
+        float core = exp(-a * a * 5.0);
+        float rim = smoothstep(0.4, 0.9, a) * (1.0 - a);
+        float3 hue = fmod(in.id, 2.0) < 1.0 ? U.hue2.rgb : U.hue1.rgb;
+        float3 film = thinFilm(260.0 + 160.0 * sin(in.along * 9.0 - t * 0.8 + in.id), 1.0 - a);
+        float beads = pow(saturate(0.5 + 0.5 * sin(in.along * 160.0 + in.id * 3.0)), 12.0) * core;
+        float3 c = mix(float3(0.8, 0.9, 1.0), hue, 0.35) * core * 0.55 + film * rim * 0.35 + hue * beads * 0.8;
+        float alpha = (core * 0.55 + rim * 0.3) * in.alpha * (1.0 - 0.75 * in.along);
+        c = fogged(c, dist, U) * alpha;
+        return float4(c, alpha * 0.5);
+    }
+    // An oral arm: a frilled ribbon, faintly milky, its edges bright and curling.
+    float edge = smoothstep(0.55, 0.98, a);
+    float3 hue = mix(U.hue0.rgb, float3(1.0, 0.95, 0.9), 0.45);
+    float3 film = thinFilm(320.0 + 200.0 * sin(in.along * 6.0 + t * 0.4 + in.id * 1.3), 0.6);
+    float3 c = hue * (0.06 + edge * 0.45) + film * edge * 0.15;
+    float alpha = (0.1 + edge * 0.45) * in.alpha * (1.0 - 0.6 * in.along);
+    c = fogged(c, dist, U) * alpha;
+    return float4(c, alpha * 0.55);
+}
+
+// MARK: The bell
+
+struct BellOut {
+    float4 position [[position]];
+    float3 world;
+    float3 normal;
+    float3 object;
+    float theta;
+    float s;       // 0 apex .. 1 margin (along the shaped profile)
+    float side;    // 0 outer (exumbrella) .. 1 inner (subumbrella)
+    float wall;    // local mesoglea thickness, in radii
+};
+
+// A point on the bell in object space, from the mesh's parameters: angle round the axis, position
+// down the profile, and side (outer, rim, inner). Shape follows the genome, the growth stage
+// (ephyra arms, the web filling in) and the pulse.
+float3 bellPoint(float theta, float s, float side, constant Uniforms &U) {
+    float R = U.bellA.x, H = U.bellA.y, phiMax = U.bellA.w;
+    float iR = U.bellB.x, iH = U.bellB.y, iPhiMax = U.bellB.z;
+    float c = U.bellC.x, arms = U.bellC.y, web = U.bellC.z, scallops = U.bellC.w;
+    // Ephyra: eight arms with forked tips; the web between them grows with maturity.
+    float a = fract(theta * 8.0 / TAU + 0.5) - 0.5;
+    float arm = smoothstep(0.25, 0.07, abs(a));
+    float fork = exp(-sq(a / 0.03)) * 0.16;
+    float star = web + (1.0 - web) * arm * (1.0 - fork);
+    float ext = mix(1.0, star, arms);
+    // Adult: notches in the margin where the rhopalia sit.
+    float an = fract(theta * scallops / TAU + 0.5) - 0.5;
+    ext *= 1.0 - U.bellD.x * exp(-sq(an / 0.2));
+    float se = s * ext;
+    float phiO = se * phiMax, phiI = se * iPhiMax;
+    float2 po = float2(R * sin(phiO), H * cos(phiO));
+    float2 pi = float2(iR * sin(phiI), iH * cos(phiI));
+    // The wall thins toward the margin, which is a fine edge, not a slab.
+    pi = mix(pi, po * float2(0.985, 1.0) - float2(0.0, R * 0.006), smoothstep(0.75, 1.0, se));
+    float2 p = mix(po, pi, side);
+    // The pulse: the margin pulls in more than the apex, the bell grows taller.
+    float k = se * se;
+    float r = p.x * (1.0 - 0.26 * c * k);
+    float y = p.y * (1.0 + 0.18 * c);
+    // A slow gelatinous jiggle, and a squash when poked.
+    float t = U.camPos.w;
+    float jig = U.bellB.w * 0.012 * R * sin(theta * 3.0 + t * 1.3) * se;
+    r += jig;
+    y *= 1.0 - U.touch2.w * 0.5;
+    r *= 1.0 + U.touch2.w * 0.3;
+    return float3(r * cos(theta), y, r * sin(theta));
+}
+
+vertex BellOut bellVertex(uint vid [[vertex_id]], const device float4 *mesh [[buffer(0)]],
+                          constant Uniforms &U [[buffer(1)]]) {
+    float4 m = mesh[vid];
+    float theta = m.x, s = m.y, side = m.z, rim = m.w;
+    float3 p = bellPoint(theta, s, side, U);
+    float e = 0.002;
+    float3 pt = bellPoint(theta + e, s, side, U);
+    float3 pv = rim > 0.5 ? bellPoint(theta, s, side + e, U) : bellPoint(theta, s + e, side, U);
+    // cross(d theta, d s) points out of the outer surface and out of the rim; the inner surface
+    // faces into the cavity.
+    float3 n = cross(pt - p, pv - p);
+    if (rim < 0.5 && side > 0.5) { n = -n; }
+    if (length(n) < 1e-9) { n = float3(0.0, side > 0.5 ? -1.0 : 1.0, 0.0); }
+    n = normalize(n);
+    if (s < 0.004) { n = float3(0.0, side > 0.5 ? -1.0 : 1.0, 0.0); }
+    float4 w = U.bellModel * float4(p, 1.0);
+    BellOut o;
+    o.position = U.viewProj * w;
+    o.world = w.xyz;
+    o.normal = (U.bellModel * float4(n, 0.0)).xyz;
+    o.object = p;
+    o.theta = theta;
+    o.s = s;
+    o.side = side;
+    float wallTop = (U.bellA.y - U.bellB.y) / U.bellA.x, wallSide = (U.bellA.x - U.bellB.x) / U.bellA.x;
+    o.wall = mix(wallTop, wallSide, s);
+    return o;
+}
+
+// The four gonads on a plane inside the bell, in object x-z: horseshoes or round leaves, with
+// the stomach glowing at the centre.
+float3 gonadGlow(float2 xz, constant Uniforms &U) {
+    float R = U.bellA.x;
+    float r = length(xz) / R;
+    if (r > 0.75) { return float3(0.0); }
+    float lam = atan2(xz.y, xz.x);
+    float lf = fract(lam / (TAU / 4.0)) * (TAU / 4.0) - TAU / 8.0;
+    float2 l = r * float2(cos(lf), sin(lf)) - float2(0.34, 0.0);
+    float rr = U.bellE.w, shape = U.bellE.z;
+    float ringD = abs(length(l) - rr * (1.0 - 0.45 * shape));
+    float leaf = exp(-sq(ringD / (0.05 + 0.06 * shape))) * 0.55;
+    leaf += exp(-sq(length(l) / (rr * 0.95))) * (0.4 + 0.3 * shape);
+    leaf *= mix(smoothstep(-0.9, -0.3, l.x / rr), 1.0, shape);
+    leaf *= 0.8 + 0.2 * sin(lam * 9.0 + r * 30.0);
+    float3 c = mix(U.hue0.rgb, float3(1.0, 0.92, 0.85), 0.15) * leaf;
+    c += mix(U.hue0.rgb, U.hue2.rgb, 0.5) * exp(-sq(r / 0.16)) * 0.5;
+    return c;
+}
+
+// Light of the bell's own: iridescent canals, the glowing notched margin, gonads, touch light.
+float3 bellEmission(BellOut in, float nv, constant Uniforms &U) {
+    float R = U.bellA.x;
+    float3 L = float3(0.0);
+    float3 o = in.object;
+    float rho = length(o.xz);
+    float t = U.camPos.w;
+    float iri = U.mood.x, light = U.mood.y, valence = U.mood.z, unease = U.mood.w;
+    float scatter = U.mood2.x, sleeping = U.mood2.y, night = U.mood2.z, flinch = U.mood2.w;
+    float glow = U.mood3.w, arms = U.bellC.y;
+
+    // Radial canals with thin-film colour running down from the apex on each pulse.
+    float N = U.bellD.y;
+    float sc = in.theta / TAU * N;
+    float dc = (fract(sc + 0.5) - 0.5) * TAU / N * rho;
+    float width = max(R * 0.0065, fwidth(dc) * 1.2);
+    float canal = exp(-sq(dc / width));
+    float sc2 = sc * 2.0 + 0.5;
+    float dc2 = (fract(sc2 + 0.5) - 0.5) * TAU / (N * 2.0) * rho;
+    canal += U.bellD.z * exp(-sq(dc2 / width)) * smoothstep(0.55, 0.75, in.s) * 0.8;
+    canal *= smoothstep(0.1, 0.22, in.s);
+    float wave = 0.55 + 0.45 * sin(TAU * (in.s * 1.4 - iri * 2.5));
+    float d = 300.0 + 220.0 * sin(TAU * (in.s * 1.2 - iri)) + 60.0 * valence;
+    float3 film = thinFilm(d, nv);
+    float3 canalC = mix(U.hue1.rgb, film * 1.2, 0.5);
+    float desync = (unease * 0.6 + scatter) * (hash11(floor(sc + 0.5) + 3.1) - 0.5);
+    float flick = 1.0 - step(hash11(floor(sc + 0.5) * 7.3 + floor(t * 9.0)), unease * 0.4);
+    L += canalC * canal * U.bellD.w * (0.4 + 0.6 * (wave + desync)) * flick * light * 1.6;
+
+    // The margin: a ring of its own light, beads at the notches (rhopalia).
+    float ringRow = smoothstep(0.975, 1.0, in.s) * (1.0 - in.side) + in.side * (1.0 - in.side) * 1.2;
+    float ring = saturate(ringRow);
+    float an = fract(in.theta * U.bellC.w / TAU + 0.5) - 0.5;
+    float bead = exp(-sq(an / 0.05)) * ring;
+    float3 lum = float3(0.25, 1.0, 0.78);
+    float3 marginC = mix(mix(U.hue2.rgb, lum, 0.45), film, 0.3);
+    float own = 0.5 + 0.6 * glow + night * 0.4 + sleeping * 0.3;
+    L += marginC * (ring * 0.9 * (1.0 - 0.7 * arms) + bead * (2.0 + 2.0 * arms)) * U.bellE.x * own * (0.6 + 0.6 * max(U.bellC.x, 0.0)) * 1.4;
+
+    // Gonads on the subumbrella near the top: seen directly on the inner surface.
+    if (in.side > 0.5) { L += gonadGlow(o.xz, U) * U.bellE.y * (0.3 + 0.3 * glow) * (1.0 + 0.7 * U.touch2.y); }
+
+    // Touch: a ring of rainbow over the bell from the touch point, brightest on the canals.
+    float dd = length(o - U.burst.xyz) / R;
+    float age = U.burst.w;
+    float ringT = exp(-sq((dd - age * 2.2) / 0.25)) * exp(-age * 1.5) * U.touch.x;
+    float flash = exp(-sq(dd / 0.4)) * exp(-age * 5.0) * U.touch.x;
+    float3 rc = mix(spectrum(fract(dd * 0.7 - age * 1.2 + in.theta * 0.2)), float3(1.0, 0.72, 0.38), U.touch.y);
+    L += rc * (ringT * 1.6 + flash) * (0.3 + canal * 1.6 + ring);
+    // Stroke: one coherent rainbow band across the bell, following the finger.
+    float sb = exp(-sq((in.s - U.touch.z) / 0.12)) * U.touch.w;
+    L += spectrum(fract((in.s - U.touch.z) * 1.6 + U.touch2.x)) * sb * (0.4 + canal * 1.4 + ring);
+    // Fright: a blue-green flood; asleep, one slow band drifting down.
+    float sleepBand = exp(-sq((fract(in.s * 0.8 - t * 0.05) - 0.5) / 0.1));
+    float flood = flinch * flinch * 2.4 + sleeping * 0.5 * sleepBand + night * 0.15;
+    L += lum * (canal * 0.9 + ring * 0.8 + 0.07) * flood;
+    // The young ephyra glows softly on its own.
+    L += mix(U.hue0.rgb, float3(0.6, 0.9, 1.0), 0.5) * 0.05 * arms * (0.6 + 0.4 * glow);
+    return L;
+}
+
+// Back faces (the far wall and the inside of the near wall): their light, dimmed by the jelly in
+// front, laid over the scene before the front faces refract it.
+fragment float4 bellBackFragment(BellOut in [[stage_in]], constant Uniforms &U [[buffer(0)]]) {
+    float3 V = normalize(U.camPos.xyz - in.world);
+    float nv = saturate(abs(dot(normalize(in.normal), V)));
+    float3 e = bellEmission(in, nv, U) * 0.45;
+    float alpha = (0.05 + 0.08 * in.wall) * (1.0 - U.mood4.z);
+    return float4(e * (1.0 - U.mood4.z), alpha);
+}
+
+// Front faces: glass. Screen-space refraction of the scene with dispersion, Fresnel reflection,
+// absorption tinted by the genome, light through the gonads, and the bell's own light.
+fragment float4 bellFrontFragment(BellOut in [[stage_in]], constant Uniforms &U [[buffer(0)]],
+                                  texture2d<float> scene [[texture(0)]]) {
+    constexpr sampler lin(filter::linear, address::clamp_to_edge);
+    float3 N = normalize(in.normal);
+    float3 V = normalize(U.camPos.xyz - in.world);
+    float nvRaw = dot(N, V);
+    if (nvRaw < 0.0) { N = -N; nvRaw = -nvRaw; }
+    float nv = saturate(nvRaw);
+    float R = U.bellA.x;
+    float2 uv = in.position.xy * U.screen.zw;
+    float3 vn = (U.view * float4(N, 0.0)).xyz;
+    float thick = in.wall + (1.0 - nv) * 0.6;
+    float2 off = vn.xy * float2(1.0, -1.0) * (0.018 + 0.05 * thick) * R;
+    float3 refr = float3(scene.sample(lin, uv - off * 0.92).r,
+                         scene.sample(lin, uv - off).g,
+                         scene.sample(lin, uv - off * 1.1).b);
+    float3 tint = mix(float3(1.0), mix(U.hue1.rgb, U.hue0.rgb, 0.5), 0.12 + 0.08 * U.mood3.x);
+    float milk = U.mood4.x;
+    float3 absorb = exp(-thick * (0.25 + 0.5 * milk) * (1.0 - tint) * 2.0);
+    float3 c = refr * absorb * (1.0 - 0.1 * thick * milk);
+    // Mesoglea scatters a little light; elders gather a warm patina.
+    c += mix(float3(0.7, 0.82, 0.95), U.hue0.rgb, 0.25) * thick * (0.015 + 0.03 * milk) * (0.6 + 0.4 * U.mood3.w);
+    float speck = 0.5 + 0.25 * sin(in.object.x * 9.0 + sin(in.object.z * 7.0)) + 0.25 * sin(in.object.z * 11.0 + in.object.y * 5.0);
+    c += float3(0.95, 0.8, 0.6) * U.mood4.y * thick * (0.03 + 0.05 * speck);
+    // Held: a warm glow from inside, on the heartbeat.
+    c += float3(1.0, 0.62, 0.32) * U.touch2.y * thick * (0.08 + 0.2 * max(U.bellC.x, 0.0));
+
+    // Light through the gonads and stomach: follow the view ray to their plane inside.
+    if (U.bellE.y > 0.0) {
+        float3x3 rot = float3x3(U.bellModel[0].xyz, U.bellModel[1].xyz, U.bellModel[2].xyz);
+        float3 camO = transpose(rot) * (U.camPos.xyz - U.bellModel[3].xyz);
+        float3 dir = normalize(in.object - camO);
+        float yg = U.bellA.z + (U.bellB.y - U.bellA.z) * 0.6;
+        float tg = (yg - in.object.y) / (abs(dir.y) > 0.05 ? dir.y : (dir.y >= 0.0 ? 0.05 : -0.05));
+        if (tg > 0.0) {
+            float3 g = in.object + dir * tg;
+            float gain = U.bellE.y * (0.5 + 0.6 * U.mood3.w) * (0.5 + 0.5 * U.mood.z) * (1.0 + 0.7 * U.touch2.y) * (1.0 - 0.4 * U.mood.w);
+            c += gonadGlow(g.xz, U) * gain * (0.6 + 0.4 * U.mood3.x) * 0.4;
+        }
+    }
+
+    c += bellEmission(in, nv, U);
+    // Fresnel: the water and the light above, mirrored at grazing angles; a sharp highlight.
+    float fres = 0.02 + 0.98 * pow(1.0 - nv, 5.0);
+    float3 refl = environment(reflect(-V, N), U);
+    c += refl * fres * 1.4;
+    float3 Hh = normalize(U.lightDir.xyz + V);
+    c += float3(1.0, 0.97, 0.92) * pow(saturate(dot(N, Hh)), 900.0) * 0.8;
+    // Rim of thin film at grazing angles: the glass catching colour.
+    c += thinFilm(420.0 + 120.0 * in.s, nv) * pow(1.0 - nv, 3.0) * 0.12;
+    float alpha = 1.0 - U.mood4.z;
+    return float4(c * alpha, alpha);
+}
+
+// MARK: The planula: a small ciliated oval, glowing
+
+struct PlanulaOut {
+    float4 position [[position]];
+    float3 world;
+    float3 normal;
+    float3 local;
+};
+
+vertex PlanulaOut planulaVertex(uint vid [[vertex_id]], const device float4 *verts [[buffer(0)]],
+                                constant Uniforms &U [[buffer(1)]]) {
+    float3 p = verts[vid * 2].xyz;
+    float3 n = verts[vid * 2 + 1].xyz;
+    float a = U.planula.x, c = U.planula.y;
+    float3 local = float3(p.x * c, p.y * a, p.z * c);
+    float3 ln = normalize(float3(n.x / c, n.y / a, n.z / c));
+    float4 w = U.bellModel * float4(local + float3(0.0, (U.bellA.y + U.bellA.z) * 0.5, 0.0), 1.0);
+    PlanulaOut o;
+    o.position = U.viewProj * w;
+    o.world = w.xyz;
+    o.normal = (U.bellModel * float4(ln, 0.0)).xyz;
+    o.local = p;
+    return o;
+}
+
+fragment float4 planulaFragment(PlanulaOut in [[stage_in]], constant Uniforms &U [[buffer(0)]],
+                                texture2d<float> scene [[texture(0)]]) {
+    constexpr sampler lin(filter::linear, address::clamp_to_edge);
+    float3 N = normalize(in.normal);
+    float3 V = normalize(U.camPos.xyz - in.world);
+    float nv = saturate(dot(N, V));
+    float2 uv = in.position.xy * U.screen.zw;
+    float3 vn = (U.view * float4(N, 0.0)).xyz;
+    float2 off = vn.xy * float2(1.0, -1.0) * 0.02 * (1.0 - nv);
+    float3 c = float3(scene.sample(lin, uv - off * 0.9).r, scene.sample(lin, uv - off).g, scene.sample(lin, uv - off * 1.1).b);
+    // Its own light: a warm core, brightest toward the front end.
+    float glow = U.mood3.w;
+    c += U.hue0.rgb * pow(nv, 1.5) * (0.35 + 0.3 * glow);
+    c += float3(1.0, 0.95, 0.88) * exp(-sq((in.local.y - 0.6) / 0.25)) * pow(nv, 2.0) * 0.5;
+    // Rows of cilia as faint meridians, a rainbow packet running down them.
+    float lam = atan2(in.local.z, in.local.x);
+    float k = fract(lam / TAU * 16.0 + U.planula.z) - 0.5;
+    float line = exp(-sq(k / 0.1)) * smoothstep(0.98, 0.7, abs(in.local.y));
+    float fw = fract(in.local.y * -0.75 + 0.5 - U.mood4.w);
+    float crest = smoothstep(0.0, 0.25, fw) * smoothstep(0.6, 0.3, fw);
+    c += spectrum(fract(fw / 0.6 + 0.2 * nv)) * crest * line * (0.6 + 0.4 * U.mood3.y);
+    c += float3(0.85, 0.95, 1.0) * line * 0.06;
+    float fres = 0.02 + 0.98 * pow(1.0 - nv, 5.0);
+    c += environment(reflect(-V, N), U) * fres * 2.0;
+    c += float3(0.25, 1.0, 0.78) * U.mood2.w * U.mood2.w * 0.8 * nv;
+    c += float3(1.0, 0.65, 0.35) * U.touch2.y * nv * 0.35;
+    float alpha = U.mood4.z;
+    return float4(c * alpha, alpha);
+}
+
+// Cilia: instanced hairs over the planula, beating in a metachronal wave that throws rainbow.
+vertex RibbonOut ciliumVertex(uint vid [[vertex_id]], uint iid [[instance_id]], constant Uniforms &U [[buffer(0)]]) {
+    float count = 700.0;
+    float fi = float(iid);
+    float y = 1.0 - 2.0 * (fi + 0.5) / count;
+    float r = sqrt(max(1.0 - y * y, 0.0));
+    float phi = fi * 2.39996;
+    float a = U.planula.x, c = U.planula.y;
+    float3 base = float3(r * cos(phi) * c, y * a, r * sin(phi) * c);
+    float3 n = normalize(float3(base.x / (c * c), base.y / (a * a), base.z / (c * c)));
+    float3 tangent = normalize(float3(0.0, -1.0, 0.0) - n * dot(float3(0.0, -1.0, 0.0), n) + 1e-4);
+    uint seg = vid / 2;
+    float u = float(seg) / 5.0;
+    float beat = sin(TAU * (y * 1.2 - U.mood4.w * 1.5));
+    float len = c * 0.22;
+    float3 p = base + n * len * u + tangent * len * (0.5 + 0.6 * beat) * u * u;
+    float3 off = float3(0.0, (U.bellA.y + U.bellA.z) * 0.5, 0.0);
+    float3 w = (U.bellModel * float4(p + off, 1.0)).xyz;
+    float3 toCam = normalize(U.camPos.xyz - w);
+    float3 dirW = normalize((U.bellModel * float4(n + tangent * beat * u, 0.0)).xyz);
+    float3 side = normalize(cross(dirW, toCam)) * c * 0.012 * (1.0 - u * 0.7);
+    float sgn = (vid & 1) ? 1.0 : -1.0;
+    w += side * sgn;
+    RibbonOut o;
+    o.position = U.viewProj * float4(w, 1.0);
+    o.world = w;
+    o.across = sgn;
+    o.along = u;
+    o.kind = y;
+    o.id = beat;
+    o.alpha = U.mood4.z;
+    return o;
+}
+
+fragment float4 ciliumFragment(RibbonOut in [[stage_in]], constant Uniforms &U [[buffer(0)]]) {
+    float core = 1.0 - abs(in.across);
+    float fw = fract(in.kind * -0.75 + 0.5 - U.mood4.w);
+    float crest = smoothstep(0.0, 0.25, fw) * smoothstep(0.6, 0.3, fw);
+    float3 c = float3(0.7, 0.85, 1.0) * 0.12 + spectrum(fract(fw / 0.6 + in.along * 0.3)) * crest * 0.9;
+    float a = core * in.alpha * (1.0 - in.along * 0.5);
+    return float4(c * a, 0.0);
+}
+
+// MARK: Post
+
+fragment float4 copyFragment(FullscreenOut in [[stage_in]], texture2d<float> src [[texture(0)]]) {
+    constexpr sampler pt(filter::nearest);
+    return src.sample(pt, in.uv);
+}
+
+// Dual-filter (Kawase) bloom: a 13-tap-ish down and a tent up, energy-conserving, no threshold,
+// so bright jelly light simply spreads.
+fragment float4 downsampleFragment(FullscreenOut in [[stage_in]], texture2d<float> src [[texture(0)]],
+                                   constant float2 &texel [[buffer(0)]]) {
+    constexpr sampler lin(filter::linear, address::clamp_to_edge);
+    float2 uv = in.uv, h = texel;
+    float4 c = src.sample(lin, uv) * 4.0;
+    c += src.sample(lin, uv + float2(-h.x, -h.y));
+    c += src.sample(lin, uv + float2(h.x, -h.y));
+    c += src.sample(lin, uv + float2(-h.x, h.y));
+    c += src.sample(lin, uv + float2(h.x, h.y));
+    return min(c / 8.0, float4(64.0));
+}
+
+fragment float4 upsampleFragment(FullscreenOut in [[stage_in]], texture2d<float> low [[texture(0)]],
+                                 texture2d<float> high [[texture(1)]], constant float2 &texel [[buffer(0)]]) {
+    constexpr sampler lin(filter::linear, address::clamp_to_edge);
+    float2 uv = in.uv, h = texel;
+    float4 c = low.sample(lin, uv + float2(-h.x * 2.0, 0.0));
+    c += low.sample(lin, uv + float2(-h.x, h.y)) * 2.0;
+    c += low.sample(lin, uv + float2(0.0, h.y * 2.0));
+    c += low.sample(lin, uv + float2(h.x, h.y)) * 2.0;
+    c += low.sample(lin, uv + float2(h.x * 2.0, 0.0));
+    c += low.sample(lin, uv + float2(h.x, -h.y)) * 2.0;
+    c += low.sample(lin, uv + float2(0.0, -h.y * 2.0));
+    c += low.sample(lin, uv + float2(-h.x, -h.y)) * 2.0;
+    return c / 12.0 + high.sample(lin, uv);
+}
+
+float3 aces(float3 x) {
+    return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
+}
+
+// Composite: depth of field from the scene depth (focused on the creature), bloom, exposure,
+// ACES tonemapping, vignette, and sRGB encoding.
+fragment float4 compositeFragment(FullscreenOut in [[stage_in]], constant Uniforms &U [[buffer(0)]],
+                                  texture2d<float> color [[texture(0)]], depth2d<float> depth [[texture(1)]],
+                                  texture2d<float> blur1 [[texture(2)]], texture2d<float> blur2 [[texture(3)]],
+                                  texture2d<float> bloom [[texture(4)]]) {
+    constexpr sampler lin(filter::linear, address::clamp_to_edge);
+    float2 uv = in.uv;
+    float3 c = color.sample(lin, uv).rgb;
+    constexpr sampler pt(filter::nearest, address::clamp_to_edge);
+    float z = depth.sample(pt, uv);
+    float coc = 0.0;
+    if (z < 1.0) {
+        float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+        float4 w = U.invViewProj * float4(ndc, z, 1.0);
+        float dist = length(w.xyz / w.w - U.camPos.xyz);
+        coc = saturate(abs(dist - U.dof.x) / U.dof.y - 1.0) * U.dof.z;
+    } else {
+        coc = 0.35 * U.dof.z;
+    }
+    float3 b1 = blur1.sample(lin, uv).rgb, b2 = blur2.sample(lin, uv).rgb;
+    float3 blurred = mix(b1, b2, smoothstep(0.4, 1.0, coc));
+    c = mix(c, blurred, smoothstep(0.02, 0.5, coc));
+    c += bloom.sample(lin, uv).rgb * U.post.x;
+    c *= U.post.y;
+    c = aces(c);
+    float2 v = uv - 0.5;
+    c *= 1.0 - U.post.w * smoothstep(0.25, 0.85, length(v * float2(1.0, 0.7)));
+    c = pow(c, float3(1.0 / 2.2));
+    return float4(c, 1.0);
+}
+
+// Present: the (upscaled) image, with a fine film grain at full resolution.
+fragment float4 presentFragment(FullscreenOut in [[stage_in]], constant Uniforms &U [[buffer(0)]],
+                                texture2d<float> src [[texture(0)]]) {
+    constexpr sampler lin(filter::linear, address::clamp_to_edge);
+    float3 c = src.sample(lin, in.uv).rgb;
+    float g = hash21(in.position.xy + fract(U.camPos.w * 13.0) * 97.0) - 0.5;
+    c += g * U.post.z;
+    return float4(c, 1.0);
+}

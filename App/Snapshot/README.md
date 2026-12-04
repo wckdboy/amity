@@ -1,0 +1,32 @@
+# Snapshot
+
+Renders the app's own 3D `Renderer` and `BodyModel` offscreen on the Mac, so a visual change can be
+looked at without a device, and measures GPU frame time.
+
+```sh
+App/Snapshot/render.sh [name]   # writes App/Snapshot/out/<name>*.png and prints GPU times
+```
+
+It compiles `App/Phren/Renderer.metal` and `App/Phren/Egg.metal` into one library with
+`xcrun metal` and builds this package. `Sources/Snapshot` holds symlinks to the app's `Body.swift`,
+`Scene.swift`, `Renderer.swift`, `Meshes.swift` and `World.swift`, so what it renders is the app
+code, not a copy. `main.swift` holds the scenes:
+
+| File | Shows |
+| --- | --- |
+| `<name>.png` | four full frames: adult awake, with a finger near, asleep, another genome |
+| `.close.png` | a framed close-up: refraction, depth of field |
+| `.sleep.png` | asleep, framed |
+| `.strip.png` | motion, 0.4 s apart, a finger to the left from frame 4, then rough handling |
+| `.pulse.png` | one beat in eight frames: quick contraction, slow relaxation with overshoot |
+| `.touch.png` | poke burst and drain-back, stroke, hold, hold release, shake |
+| `.genomes.png` | six adult genomes from different moments |
+| `.growth.png` | maturity 0 to 5: planula, ephyra, young medusa, medusa, elder |
+| `.egg.png` | the hatch screen's egg (a SwiftUI shader) |
+
+GPU times are taken from `MTLCommandBuffer.gpuStartTime`/`gpuEndTime` over 240 frames at
+1320x2868, at native scale and at the shipping 0.67 scale with MetalFX. A Mac GPU is not an iPhone:
+read them as relative figures only.
+
+The motion uses a seeded generator, so two runs give the same frames. `out/` and `.build/` are
+ignored. The app target (`App/project.yml`, `sources: [Phren]`) never sees this folder.
