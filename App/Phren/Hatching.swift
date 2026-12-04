@@ -21,10 +21,18 @@ struct HatchView: View {
             .frame(width: 220, height: 220)
             .accessibilityHidden(true)
             Text("Show it a moment.")
+                .accessibilityIdentifier("phren.hatch.prompt")
                 .font(.footnote)
                 .foregroundStyle(.white.opacity(0.6))
             Spacer()
-            if cameraAvailable {
+            if TestMode.isOn {
+                // Test mode never opens the camera: it hatches from the time and a fixed palette.
+                Button("Hatch from right now") { store.hatch(from: TestMode.fixedMoment()) }
+                    .buttonStyle(.plain)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.8))
+                    .accessibilityIdentifier("phren.hatch.now")
+            } else if cameraAvailable {
                 Button("Open the camera") { showingCamera = true }
                     .buttonStyle(.plain)
                     .font(.footnote.weight(.medium))

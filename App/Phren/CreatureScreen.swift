@@ -38,6 +38,8 @@ struct CreatureScreen: View {
                 }
                 .accessibilityElement()
                 .accessibilityLabel(Describe.state(life.state))
+                .accessibilityIdentifier("phren.creature")
+                .accessibilityValue(TestMode.isOn ? TestProbe.shared.text : "")
                 .accessibilityAction(named: "Stroke") { store.touch(.stroke, strength: 0.6) }
                 .accessibilityAction(named: "Hold") { store.touch(.hold, strength: 0.6) }
                 .accessibilityAction(named: "Praise") { store.praise() }
@@ -108,6 +110,7 @@ final class TouchReader {
         }
         guard startedOnBody else {
             if travelled < 12 && duration < 0.3 {
+                if TestMode.isOn { TestProbe.shared.backgroundTaps += 1 }
                 // Two quick taps beside it: approval for whatever it just did.
                 if Date().timeIntervalSince(lastBackgroundTap) < 0.4 {
                     onPraise()

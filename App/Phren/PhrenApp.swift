@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 @main
 struct PhrenApp: App {
@@ -29,6 +30,8 @@ struct PhrenApp: App {
     /// already begun in the store by now, so what is sensed lands after it. On background,
     /// every sensor stops; there are no background modes.
     private func senseIfLiving(_ phase: ScenePhase) {
+        // Test mode never senses: no permission prompts, nothing read from the world.
+        guard !TestMode.isOn else { return }
         if phase == .background || store.life == nil {
             senses.stop()
         } else if phase == .active {
@@ -58,5 +61,9 @@ struct RootView: View {
             }
         }
         .animation(.easeInOut(duration: 1.2), value: store.life == nil)
+        .onAppear {
+            // Test runs keep the screen awake, so a long run is not cut short by auto-lock.
+            if TestMode.isOn { UIApplication.shared.isIdleTimerDisabled = true }
+        }
     }
 }
