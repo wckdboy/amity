@@ -151,7 +151,7 @@ behavior. It never claims to remember what it doesn't (contract rule 8).
 - **Character without categories.** Tendencies may be tracked internally; never shown as a type.
 - **Quirks are the soul.** Small unexplained habits from rare tendencies plus chance.
 - **Taste that forms** by association, and can flip.
-- **Growth without a ladder.** Shifts triggered by time and life together.
+- **Growth without a ladder.** Shifts triggered by time and life together (see *Growing up*).
 - **Firsts** are noticed, kept and return as anniversaries.
 - **Stays itself.** Change is gradual and continuous.
 
@@ -172,6 +172,89 @@ behavior. It never claims to remember what it doesn't (contract rule 8).
 - **Pursuits, invention and a little mystery.**
 - **Reunions** depend on how long I was gone and who it is. Long absence means hibernation,
   then a slow, glad waking.
+
+## Growing up
+
+A Phren hatches as a single cell and grows, following a jellyfish's real life cycle (planula, ephyra, medusa). Growth is a continuous path, not a ladder: one
+`maturity` value and a body that develops along it. Its phases are names we give to regions of
+that path, not levels it is promoted through.
+
+| Phase | Roughly | Body | What it can do |
+| --- | --- | --- | --- |
+| Cell | hatching to about a day | One luminous ciliated cell (a planula). It drifts, divides inside itself and turns toward light and warmth. | Feels light, touch, warmth and time |
+| Larva | days to about two weeks | A tiny eight-armed star (an ephyra) that pulses. It swims, explores and starts to collect. | Every sense, pocket ones included (walks, places, my day); makes its first traces |
+| Juvenile | weeks | A young medusa: the bell closes, tentacles, oral arms and pigment come in. It plays, builds and grazes its world. | Learns likes; anticipates me |
+| Adult | months | A medusa with a pulsing bell and long trailing tentacles, its form shaped by the genome *and* by how it lived. | Tends its world; builds lasting things |
+| Elder | a year and more | Slower and calmer, with a patina and the largest memory. It keeps changing very slowly. | Keeps its world; anniversaries |
+
+**Time and life together.** Each phase needs a minimum of lived time *and* enough life:
+nourishment, distinct experiences and treatment. A Phren that is fed light, music, walks and care
+grows sooner than one that only waits. Neither can be rushed past the time floor.
+
+**Nourishment.** Growth runs on an energy budget, filled by:
+- **Light**, through the symbionts in its skin: real ambient light and daylight.
+- **Food** it grazes from its world (see *Its world*).
+- **Care**: gentle touch, being held, being looked at.
+- **My life outside**: steps walked, places visited, weather lived through. It thrives when my life
+  does (principle 4).
+
+**Shaped by its life.** The body's development is the genome's tendencies bent by experience,
+for example:
+- much music gives more vivid combs;
+- much light gives more pigment;
+- being carried often gives a longer, more streamlined body;
+- much touch gives softer, longer tentacles.
+
+Two Phrens from the same moment grow apart.
+
+**No regression, no harm.** Without nourishment growth pauses; it never reverses and never hurts.
+Phrens never die (principle 1).
+
+## Its world
+
+Phren lives in a small world: a pool of water and light that is part of its state, replayed like
+everything else.
+
+- **Water**: clarity, warmth, oxygen and nutrients. Warmth follows the season and the real weather.
+- **Light**: day and night from local time, brightened or dimmed by the real light around the phone.
+- **Life in it**: a few patches of glowing flora (algae, moss, plankton) whose biomass grows with
+  light and nutrients and is grazed. Simple, bounded, coupled dynamics.
+- **Seasons** follow the real calendar where I live.
+
+**Ecology runs both ways.**
+- **It changes its world:**
+  - grazing thins a patch, so it has to roam;
+  - its waste and its glow feed the flora;
+  - its traces become substrate where gardens and reefs grow;
+  - overgrazing one place pushes it to wander and lets that patch recover.
+- **The real world changes it:**
+  - real rain brings nutrients;
+  - sound sets the water rippling;
+  - my touch stirs the water and oxygenates it;
+  - a new place brings new drift-life.
+
+**No neglect.** When I'm away long, the world goes into a winter: the flora retreat into spores and
+the water clears. They regrow when I return. Nothing dies of my absence.
+
+The world's state lives in the life core with the creature, under the determinism contract. Its
+dynamics step coarsely (per minute, per hour while hibernating) to stay cheap.
+
+## Physics
+
+The moment-to-moment world is simulated, not animated. This is the app layer, a view that never
+writes creature state.
+
+- **Water**:
+  - a cheap flow field of curl noise, currents, the creature's wake and touch vortices that carries
+    motes, plankton and the body;
+  - buoyancy and drag on everything.
+- **Gravity is the phone's**:
+  - tilt the phone and the water sloshes, the creature drifts and settles;
+  - shake it and everything swirls.
+- **Soft bodies**:
+  - tentacles and fringes as constrained chains;
+  - the body deforms under touch and currents.
+- **The world reacts to touch**: a fingertip makes a current; a stroke leaves a wake.
 
 ## Sensing the world
 
@@ -286,7 +369,8 @@ Not now. Choices that keep the door open:
 ## Open questions
 
 - [ ] One Phren for life, or can I hatch again? (For the experiment: one.)
-- [ ] Does it ever age out after years?
+- [x] Does it ever age out after years? No death. Past adulthood it becomes an elder and keeps
+  changing slowly (see *Growing up*). Whether an elder can seed a new life is open.
 - [ ] How much should it learn about my days?
 
 ## Sources
