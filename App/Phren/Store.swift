@@ -96,7 +96,10 @@ final class Store {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
                 guard let self, self.present, !self.draining else { continue }
-                self.life?.advance(to: self.now())
+                // Read the time before mutating `life`: `now()` reads `life`, and reading it inside
+                // the mutating call is an overlapping access that aborts at runtime.
+                let tick = self.now()
+                self.life?.advance(to: tick)
                 if self.dirty && Date().timeIntervalSince(self.lastSave) > 30 { self.save() }
             }
         }
