@@ -7,9 +7,8 @@ import Testing
 /// a new rule version (AGENTS.md, determinism contract rule 1). The values must be identical on
 /// every platform CI runs on; a mismatch on one platform means non-portable arithmetic crept in.
 ///
-/// RulesV2 is not frozen until the first creature hatches under it (or migrates to it) on a
-/// device; until then these may change, explicitly, with old and new values in the commit.
-/// History: b508905ed69a0495 / 987c48018eb1a8e2 (senses), then the values below (growing up and
+/// Frozen since 2026-12-04, when RulesV2 shipped to the owner's iPhone. Before that it changed
+/// explicitly, with old and new values in each commit. History: b508905ed69a0495 / 987c48018eb1a8e2 (senses), then the values below (growing up and
 /// its world; the sensing scenario now starts from a raised juvenile), then migrated life
 /// 1b004e0998a7f68c -> 8c64cd816d738e4e (pocket-first: a larva perceives motion, place, activity).
 @Suite("RulesV2 golden")

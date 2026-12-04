@@ -1,7 +1,6 @@
-// NOT FROZEN YET. RulesV2 freezes when the first creature hatches under it (or migrates to it)
-// on a device. Until then its golden values in RulesV2GoldenTests may change, but only
-// explicitly: every change states the old and new values in its commit message. From then on,
-// do not change behavior here; put new behavior in RulesV3. Portable arithmetic only (AGENTS.md).
+// FROZEN. RulesV2 shipped to the owner's iPhone on 2026-12-04, where creatures hatch under it.
+// Its golden values in RulesV2GoldenTests pin it. Do not change behavior here; put new behavior in
+// RulesV3. Portable arithmetic only (AGENTS.md).
 
 /// The second laws of a Phren's life. RulesV1's laws, copied unchanged where nothing new touches
 /// them so a migrated creature keeps its nature, plus:
