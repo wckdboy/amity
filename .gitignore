@@ -10,3 +10,4 @@ App/Phren/Info.plist
 .worktrees/
 .worktrees/
 .eng-evidence/
+.agents/**/__pycache__/
