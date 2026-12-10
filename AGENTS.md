@@ -101,9 +101,11 @@ unverified. Visual or motion changes must say they were not seen on a device unl
 <!-- eng:begin -->
 ## Engineering controls
 
-This repository uses the portable `eng` kit. The commands below are authoritative; the
-operation manual is [`.agents/README.md`](.agents/README.md) and the change lifecycle is
-[`.agents/references/change-lifecycle.md`](.agents/references/change-lifecycle.md).
+This repository uses the [Invincible](https://invincible.run) kit. Follow the standard in
+[`.agents/STANDARD.md`](.agents/STANDARD.md); this file overrides it where they differ. The commands
+below are authoritative; the operation manual is [`.agents/README.md`](.agents/README.md), the
+change lifecycle is [`.agents/references/change-lifecycle.md`](.agents/references/change-lifecycle.md)
+and task skills are in `.agents/skills/`.
 
 - Fast check: `./.agents/bin/eng verify --profile fast`
 - Full check, including security scans: `./.agents/bin/eng verify --profile full`
